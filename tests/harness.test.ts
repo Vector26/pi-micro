@@ -277,6 +277,54 @@ test("watchdog: deep indentation in a reply is not blank space", async (t) => {
 	assert.equal(events().filter((e) => e.event === "watchdog").length, 0);
 });
 
+test("watchdog: a function quoted twice is not a loop; the same passage three times is, and is not handed back (seen live: 9 false stops)", async (t) => {
+	// A realistic handler (~900 chars): longer than the 240-char probe, so the second copy can match the first.
+	const fn = [
+		"def _cmd_hexists(self, client_sock, args):",
+		"    if len(args) < 3:",
+		"        self.send_resp(client_sock, 'error', b'ERR wrong number of arguments for HEXISTS')",
+		"        return",
+		"    key = args[1]",
+		"    field = args[2]",
+		"    with self.lock:",
+		"        entry = self.data.get(key)",
+		"        if entry is None:",
+		"            self.send_resp(client_sock, 'integer', 0)",
+		"            return",
+		"        if entry[0] != 'hash':",
+		"            self.send_resp(client_sock, 'error', b'WRONGTYPE Operation against a key holding the wrong kind of value')",
+		"            return",
+		"        exists = 1 if field in entry[1] else 0",
+		"        self.send_resp(client_sock, 'integer', exists)",
+		"",
+		"def _cmd_hlen(self, client_sock, args):",
+		"    key = args[1]",
+		"    with self.lock:",
+		"        entry = self.data.get(key)",
+		"        self.send_resp(client_sock, 'integer', len(entry[1]) if entry and entry[0] == 'hash' else 0)",
+		"",
+	].join("\n");
+	const quotedTwice = `The handler is:\n${fn}\nThe dispatcher calls it by name. Fixed, it would read:\n${fn}\nThat looks right, so the bug is elsewhere: check the dispatcher's spelling of the name. `;
+	const loop = "Wait, I will check the dispatcher again to see which name it calls for HEXISTS and compare it with the handler. ";
+	const { session, faux, events } = await harness(t, { streamed: true });
+	let resumed = "";
+	faux.setResponses([
+		fauxAssistantMessage([fauxThinking(`${quotedTwice}${"Checking the next part of the server. ".repeat(10)}`), fauxText("The handler looks right.")]),
+		fauxAssistantMessage([fauxThinking(loop.repeat(12)), fauxText("…")]),
+		((ctx: Context) => {
+			resumed = allSeen(ctx);
+			return say("I will read the dispatcher.");
+		}) as never,
+	]);
+	await session.prompt("Explain the layout of this repository briefly please");
+	await session.prompt("And the dispatcher?");
+	const trips = events().filter((e) => e.event === "watchdog");
+	assert.deepEqual(trips.map((e) => e.reason), ["thinking is repeating itself"], "only the real loop");
+	assert.ok((trips[0].chars as number) < 1500, `caught on its third pass, not at the budget (${trips[0].chars} chars)`);
+	assert.doesNotMatch(resumed, /a stopped reply is not kept/, "the loop is not handed back");
+	assert.match(resumed, /Do not restart the same deliberation/);
+});
+
 test("watchdog (headless runner): code typed as text is cut short and sent to files (seen live: 34k chars per reply on Redis)", async (t) => {
 	const { session, faux, cwd, events } = await harness(t);
 	const code = "```python\n" + "def handler(cmd):\n    return cmd.upper()\n\n".repeat(150) + "```";

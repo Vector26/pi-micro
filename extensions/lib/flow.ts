@@ -83,7 +83,7 @@ export function phaseLine(phase: Phase, s: MicroState, f: FlowFacts, ui: boolean
 			const last = clip(f.check?.tail.split("\n").pop() ?? "", 140);
 			const stuck =
 				f.redStreak >= 3
-					? ` ${f.redStreak} changes and the check still fails: stop editing, read the failure, name its cause in one line, then change one thing. A test can be wrong too: if what it expects contradicts the goal's words, fix the test.`
+					? ` ${f.redStreak} changes and the check still fails: stop editing, read the failure, name its cause in one line, then change one thing. If the failure does not show its cause (an empty reply, a dropped connection), make it show: call the failing code directly in a few lines and print the full error. A test can be wrong too: if what it expects contradicts the goal's words, fix the test.`
 					: "";
 			const missing = f.check?.code === 126 || f.check?.code === 127 ? " The check command itself is not found: call brief again with a check that runs." : "";
 			return `${stepLabel(s)} · BUILD: make the check pass with the least code. CHECK FAILING — ${last}.${missing}${stuck}`;

@@ -105,6 +105,7 @@ const THINK_TAIL = 1000;
 /** Spaces and tabs in a row that no code or prose needs (seen live: Gemma emitted 10k spaces after an apostrophe). */
 const BLANK_RUN = 200;
 const BLANK = "the reply turned into blank space";
+const LOOPING = "thinking is repeating itself";
 const BLANK_RE = new RegExp(`[ \\t]{${BLANK_RUN}}`);
 
 /** The request payload with a thinking cap, or undefined to leave it as it is. */
@@ -656,7 +657,11 @@ export default function piMicro(pi: ExtensionAPI) {
 			nextLoopProbe += LOOP_PROBE * 2;
 			const norm = thinking.toLowerCase().replace(/\s+/g, " ");
 			const probe = norm.slice(-LOOP_PROBE);
-			if (norm.slice(0, -LOOP_PROBE).includes(probe)) reason = "thinking is repeating itself";
+			const before = norm.slice(0, -LOOP_PROBE);
+			// Seen twice before, not once: quoting code to read it and again to change it is normal (seen live:
+			// 9 false stops in 13 minutes on Redis, each on a function quoted twice).
+			const first = before.indexOf(probe);
+			if (first >= 0 && before.includes(probe, first + 1)) reason = LOOPING;
 		}
 		// UI: at most 2 aborts per request (a user is waiting and can step in).
 		if (!reason || (ctx.hasUI && trips >= 2)) return;
@@ -672,7 +677,8 @@ export default function piMicro(pi: ExtensionAPI) {
 		trips++;
 		stalls++;
 		const hard = ctx.hasUI || runner;
-		stoppedAt = hard && reason !== CODE_AS_TEXT ? thinking.trimEnd().slice(-THINK_TAIL).trim() : "";
+		// A loop's end is the loop itself: handing it back would feed it.
+		stoppedAt = hard && reason !== CODE_AS_TEXT && reason !== LOOPING ? thinking.trimEnd().slice(-THINK_TAIL).trim() : "";
 		log("watchdog", { reason, chars, mode: hard ? "abort" : "steer" });
 		if (!hard) {
 			quiet = true;
