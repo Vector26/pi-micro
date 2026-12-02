@@ -1,0 +1,8 @@
+{
+  "id": "e2-roman-fix",
+  "level": "easy",
+  "weight": 1,
+  "title": "Fix a buggy Roman numeral module (existing code + failing tests)",
+  "timeout_s": 900,
+  "prompt": "The tests in test_roman.py fail. Fix roman.py so that all of them pass.\nto_roman(n) converts an integer from 1 to 3999 to a Roman numeral and raises ValueError outside that range. from_roman(s) converts a numeral back and must raise ValueError for anything that is not a valid, canonical numeral, for example 'IIII', 'VX', 'IC', '', 'abc' or lowercase 'iv'.\nDo not change test_roman.py."
+}

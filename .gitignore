@@ -1,0 +1,10 @@
+node_modules/
+__pycache__/
+agent/sessions/
+agent/auth.json
+logs/
+# eval runs: keep only the scorecards (session logs hold local paths)
+eval/results/*
+!eval/results/*/
+eval/results/*/*
+!eval/results/*/scorecard.md

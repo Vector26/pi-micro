@@ -1,0 +1,8 @@
+{
+  "id": "m2-shop-discounts",
+  "level": "medium",
+  "weight": 2,
+  "title": "Add discount codes to an existing package without breaking it",
+  "timeout_s": 1200,
+  "prompt": "Add discount codes to the existing shop package (shop/cart.py). Money is Decimal throughout.\n- `Cart.apply_code(code)` accepts SAVE10, BULK and FREESHIP, case-insensitively. An unknown code raises `ValueError(\"unknown code: <code as given>\")`. Applying a code that is already applied does nothing. At most two different codes: applying a third raises `ValueError(\"too many codes\")`.\n- `Cart.discount()` returns the total discount: BULK takes 15% off every line whose quantity is 10 or more; then SAVE10 takes 10% off what is left of the subtotal after the BULK discount. No codes means Decimal('0').\n- `Cart.shipping()` is Decimal('4.99') when the cart is not empty and subtotal minus discount is under 50, unless FREESHIP is applied; otherwise Decimal('0').\n- `Cart.checkout_total()` is subtotal - discount + shipping, rounded to cents with ROUND_HALF_UP.\nAll existing tests in tests/ must keep passing. Add tests for the new behaviour and run the whole test suite."
+}

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Run a command in the pi-micro sandbox (no network, only the current folder writable, home hidden).
+#   cd my-project && pi-micro-sandbox python3 -m pytest -q
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+NODE="$(bash "$ROOT/scripts/node22.sh")"
+exec "$NODE" --no-warnings "$ROOT/scripts/sandbox.ts" "$@"

@@ -1,0 +1,164 @@
+/**
+ * The engineering process as a fixed path the harness walks the model through. The model is
+ * never asked to remember a method: each call ends with one line naming the phase and the one
+ * thing to do, the phase decides which tools it sees, and the harness moves to the next phase
+ * itself from facts it measures (brief recorded, plan on the agenda, the check's exit code).
+ *
+ *   no brief                  -> UNDERSTAND  ask (UI) or call brief; nothing can change
+ *   no plan                   -> PLAN        agenda op=plan; nothing can change
+ *   open step, no failing test-> TEST        only test files can change
+ *   open step, check failing  -> BUILD       any change; check passes -> step closed by the harness
+ *   all steps closed          -> REVIEW      every criterion against the code, once
+ *   reviewed                  -> DONE        final answer
+ *
+ * "No failing test" = the check passes, or it fails while the project has no test file yet
+ * (a new project: the failure is "no tests", not a test describing the step).
+ */
+import { readdirSync } from "node:fs";
+import { basename, extname, join } from "node:path";
+import { activePath, clip, leafItems, type MicroState, openItems } from "./agenda.ts";
+import type { CheckResult } from "./check.ts";
+
+export type Phase = "understand" | "plan" | "test" | "build" | "review" | "done";
+
+export interface FlowFacts {
+	check?: CheckResult;
+	/** A test file changed during the current step. */
+	stepTests: boolean;
+	/** The workspace holds at least one test file. */
+	hasTests: boolean;
+	reviewed: boolean;
+	/** Changes in a row after which the check still failed (BUILD). */
+	redStreak: number;
+}
+
+export function phaseOf(s: MicroState, f: FlowFacts): Phase | null {
+	if (!s.goal) return null;
+	if (!s.brief) return "understand";
+	if (s.agenda.length === 0) return "plan";
+	if (openItems(s).length > 0) return f.check && !f.check.ok && (f.stepTests || f.hasTests) ? "build" : "test";
+	return f.reviewed ? "done" : "review";
+}
+
+const READ_ONLY = ["read", "bash", "grep", "find", "ls", "propose_action"];
+/** Tools the model is shown per phase (null: all). Fewer choices, fewer wrong turns. */
+export const TOOLS_FOR: Record<Phase, string[] | null> = {
+	understand: [...READ_ONLY, "brief"],
+	plan: [...READ_ONLY, "agenda", "brief"],
+	test: null,
+	build: null,
+	review: null,
+	done: null,
+};
+
+/** Drops the tools the phase does not use from an OpenAI-style request, or undefined to keep it. */
+export function filterTools(payload: unknown, phase: Phase | null): Record<string, unknown> | undefined {
+	const allowed = phase ? TOOLS_FOR[phase] : null;
+	const p = payload as Record<string, unknown> | undefined;
+	if (!allowed || !p || !Array.isArray(p.tools)) return undefined;
+	const name = (t: { name?: string; function?: { name?: string } }) => t.function?.name ?? t.name ?? "";
+	const tools = (p.tools as Array<{ name?: string; function?: { name?: string } }>).filter((t) => allowed.includes(name(t)));
+	return tools.length === p.tools.length ? undefined : { ...p, tools };
+}
+
+function stepLabel(s: MicroState): string {
+	const { task } = activePath(s);
+	const all = leafItems(s);
+	const n = task ? all.indexOf(task) + 1 : 0;
+	return task ? `STEP ${n}/${all.length} «${clip(task.text, 100)}»` : "STEP ?";
+}
+
+/** The one instruction for this call. */
+export function phaseLine(phase: Phase, s: MicroState, f: FlowFacts, ui: boolean): string {
+	switch (phase) {
+		case "understand":
+			return ui
+				? "UNDERSTAND: unclear what to build? Ask at most 3 numbered questions (under 100 words) and stop. Clear? Call brief."
+				: "UNDERSTAND: nobody can answer questions in this run. Read what you need, then call brief (open points go in assumptions).";
+		case "plan":
+			return "PLAN: call agenda op=plan with 2-6 steps. Step 1 is the smallest version that runs end to end; then one feature per step, easiest first.";
+		case "test":
+			return `${stepLabel(s)} · TEST: write a test that fails until this step works. Only test files can change now.`;
+		case "build": {
+			const last = clip(f.check?.tail.split("\n").pop() ?? "", 140);
+			const stuck =
+				f.redStreak >= 3
+					? ` ${f.redStreak} changes and the check still fails: stop editing, read the failure, name its cause in one line, then change one thing.`
+					: "";
+			const missing = f.check?.code === 126 || f.check?.code === 127 ? " The check command itself is not found: call brief again with a check that runs." : "";
+			return `${stepLabel(s)} · BUILD: make the check pass with the least code. CHECK FAILING — ${last}.${missing}${stuck}`;
+		}
+		case "review":
+			return "REVIEW: every step passes. Check each criterion below against the code, fix any gap, remove what was not asked for, then answer.";
+		case "done":
+			return "DONE: give the user the final answer in under 100 words.";
+	}
+}
+
+/** The REVIEW checklist, shown once when the last step closes. */
+export function reviewList(s: MicroState): string {
+	const criteria = s.brief?.criteria.map((c, i) => `C${i + 1}. ${c}`).join("\n") ?? "";
+	return `[pi-micro REVIEW] Goal (verbatim): «${s.goal}»\n${criteria}\nOne line per criterion: where it is done and which test proves it.`;
+}
+
+const TOOL_NAMES = "brief|agenda|write|edit|read|bash|propose_action";
+const TEXT_CALL = new RegExp(`\\b(${TOOL_NAMES})\\s*\\(\\s*\\w+\\s*=|"name"\\s*:\\s*"(${TOOL_NAMES})"|<tool_call>\\s*\\{?\\s*"?(${TOOL_NAMES})?`);
+
+/** A tool call the model wrote as text (it never runs): the tool's name, or null. */
+export function textToolCall(reply: string): string | null {
+	const m = TEXT_CALL.exec(reply);
+	return m ? (m[1] ?? m[2] ?? m[3] ?? "tool") : null;
+}
+
+const CODE_EXT = new Set([".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".rb", ".php", ".swift", ".sh", ".lua"]);
+
+export function isCodePath(p: string): boolean {
+	return CODE_EXT.has(extname(p).toLowerCase());
+}
+
+const TEST_DIR = /(^|\/)(tests?|spec|__tests__)\//i;
+const TEST_FILE = /^(test_.+|.+_test\.[a-z]+|.+\.(test|spec)\.[a-z]+|tests?\.py|conftest\.py)$/i;
+
+/** A test file by convention, or a file the brief's check command names. */
+export function isTestPath(p: string, check = ""): boolean {
+	const rel = p.replace(/^\.\//, "");
+	if (TEST_DIR.test(rel) || TEST_FILE.test(basename(rel))) return true;
+	return check.split(/\s+/).some((w) => w && basename(w) === basename(rel) && isCodePath(w));
+}
+
+/** Files a shell command writes, as far as its text shows: redirects, tee, sed -i, cp/mv targets, touch. */
+export function writeTargets(cmd: string): string[] {
+	const out: string[] = [];
+	const body = cmd.replace(/<<-?\s*['"]?(\w+)['"]?[^\n]*\n[\s\S]*?\n\s*\1\s*(?:\n|$)/g, "\n");
+	for (const m of body.matchAll(/(?<![<0-9&])>>?\s*([^\s;&|<>]+)/g)) if (m[1] !== "/dev/null") out.push(m[1]);
+	for (const seg of body.split(/&&|\|\||;|\||\n/)) {
+		const all = seg.trim().split(/\s+/).filter(Boolean);
+		// Words up to the first redirect belong to the command (redirect targets are counted above).
+		const end = all.findIndex((a) => /^\d*[<>]/.test(a));
+		const w = end === -1 ? all : all.slice(0, end);
+		const args = w.slice(1).filter((a) => !a.startsWith("-"));
+		if (w[0] === "tee" || w[0] === "touch") out.push(...args);
+		else if (w[0] === "sed" && w.some((a) => /^-i/.test(a))) out.push(...args.slice(1));
+		else if ((w[0] === "cp" || w[0] === "mv") && args.length >= 2) out.push(args[args.length - 1]);
+	}
+	return out.map((t) => t.replace(/^['"]|['"]$/g, ""));
+}
+
+const SKIP = new Set(["node_modules", "__pycache__", "venv", ".venv", "dist", "build", "target"]);
+
+/** Whether the workspace holds a test file (depth-limited walk). */
+export function hasTestFiles(dir: string, check = "", depth = 4, rel = ""): boolean {
+	let entries: import("node:fs").Dirent[];
+	try {
+		entries = readdirSync(join(dir, rel), { withFileTypes: true });
+	} catch {
+		return false;
+	}
+	for (const e of entries) {
+		if (e.name.startsWith(".") || SKIP.has(e.name)) continue;
+		const p = rel ? `${rel}/${e.name}` : e.name;
+		if (e.isFile() && isCodePath(p) && isTestPath(p, check)) return true;
+	}
+	if (depth <= 0) return false;
+	return entries.some((e) => e.isDirectory() && !e.name.startsWith(".") && !SKIP.has(e.name) && hasTestFiles(dir, check, depth - 1, rel ? `${rel}/${e.name}` : e.name));
+}

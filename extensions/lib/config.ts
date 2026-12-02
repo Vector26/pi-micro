@@ -1,0 +1,46 @@
+/**
+ * Runtime knobs, read once from PI_MICRO_* env vars. Defaults are tuned for models under 20B
+ * parameters: short thinking, few full tool outputs, early compaction.
+ */
+
+export const LAYERS = ["anchor", "watchdog", "aging", "compact", "gates"] as const;
+export type Layer = (typeof LAYERS)[number];
+
+export interface MicroConfig {
+	/** Layers switched off via PI_MICRO_OFF=anchor,gates (for A/B runs). */
+	off: Set<Layer>;
+	/** Thinking characters allowed per assistant message before the watchdog aborts it. */
+	thinkBudget: number;
+	/** Keep this many most-recent tool results intact; older ones are clipped. */
+	agingKeep: number;
+	/** Share of the message room (budget minus system prompt and tools) that triggers a mid-run cut. */
+	compactAt: number;
+	/** Lower share used when a milestone just finished (cut at a clean boundary). */
+	compactAtMilestone: number;
+	/** Ask the model for working notes during compaction (falls back to harness-only summary). */
+	compactNotes: boolean;
+	/** JSONL event log directory ("" = no log). */
+	logDir: string;
+}
+
+function num(env: NodeJS.ProcessEnv, key: string, fallback: number): number {
+	const v = Number(env[key]);
+	return Number.isFinite(v) && env[key] !== "" && env[key] !== undefined ? v : fallback;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): MicroConfig {
+	const off = new Set<Layer>();
+	for (const raw of (env.PI_MICRO_OFF ?? "").split(",")) {
+		const name = raw.trim() as Layer;
+		if ((LAYERS as readonly string[]).includes(name)) off.add(name);
+	}
+	return {
+		off,
+		thinkBudget: Math.max(500, num(env, "PI_MICRO_THINK_BUDGET", 6000)),
+		agingKeep: Math.max(1, num(env, "PI_MICRO_AGING_KEEP", 4)),
+		compactAt: num(env, "PI_MICRO_COMPACT_AT", 0.7),
+		compactAtMilestone: num(env, "PI_MICRO_COMPACT_AT_MILESTONE", 0.4),
+		compactNotes: env.PI_MICRO_COMPACT_NOTES !== "0",
+		logDir: env.PI_MICRO_LOG_DIR ?? "",
+	};
+}

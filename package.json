@@ -1,0 +1,10 @@
+{
+  "name": "pi-micro",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "pi for local models under 20B: a harness-driven engineering process (understand, spec tests, build, review), Docker sandbox, approval-gated destructive actions",
+  "scripts": {
+    "test": "bash scripts/test.sh"
+  }
+}

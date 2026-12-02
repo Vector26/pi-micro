@@ -1,0 +1,288 @@
+/**
+ * End-to-end: a real pi AgentSession, pi's faux model playing a small model, pi-micro loaded.
+ * Each faux step sees the exact context the model would see, so the tests assert on what
+ * the harness injects, blocks and compacts. No GPU, no network; the check runs as a stub.
+ */
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { type Context, fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall } from "@mariozechner/pi-ai";
+import { withThinkingCap } from "../extensions/pi-micro.ts";
+import { type CheckRunner, summarize } from "../extensions/lib/check.ts";
+import { allSeen, call, fakeUI, harness, say, seen, until } from "./helpers.ts";
+
+const BRIEF = { summary: "Add what the user asked for, as described in the request.", criteria: ["it works as asked", "a check passes"], check: "python3 -m pytest -q" };
+
+/** Records what the model saw at each step. */
+function recorder() {
+	const views: string[] = [];
+	const step = (fn: () => unknown) => ((ctx: Context) => (views.push(seen(ctx)), fn())) as never;
+	return { views, step };
+}
+
+test("full path (headless): understand, plan, test first, build, the harness closes steps, review", async (t) => {
+	const check: CheckRunner = async (_c, dir) => {
+		const has = (f: string) => existsSync(join(dir, f));
+		const src = has("tool.py") ? readFileSync(join(dir, "tool.py"), "utf8") : "";
+		if (!has("tests/test_tool.py")) return summarize(5, "no tests ran in 0.01s", 1);
+		if (!src.includes("print(1)")) return summarize(1, "FAILED tests/test_tool.py::test_prints_one\n1 failed", 1);
+		if (has("tests/test_twice.py") && !src.includes("twice")) return summarize(1, "FAILED tests/test_twice.py::test_twice\n1 failed, 1 passed", 1);
+		return summarize(0, "2 passed", 1);
+	};
+	const { session, faux, cwd, events, checks } = await harness(t, { check });
+	const { views, step } = recorder();
+	faux.setResponses([
+		step(() => call("write", { path: "tool.py", content: "print(1)\n" })),
+		step(() => call("brief", BRIEF)),
+		step(() => call("agenda", { op: "plan", items: [{ id: 1, text: "MVP: tool.py prints 1" }, "add --twice"] })),
+		step(() => call("write", { path: "tool.py", content: "print(1)\n" })),
+		step(() => call("write", { path: "tests/test_tool.py", content: "def test_prints_one(): ...\n" })),
+		step(() => call("write", { path: "tool.py", content: "print(1)\n" })),
+		step(() => call("agenda", { op: "done", note: "twice works" })),
+		step(() => call("write", { path: "tests/test_twice.py", content: "def test_twice(): ...\n" })),
+		step(() => call("edit", { path: "tool.py", edits: [{ oldText: "print(1)", newText: "print(1)  # twice" }] })),
+		step(() => say("C1: tool.py prints 1 (tests/test_tool.py). C2: the check passes (2 passed).")),
+	]);
+	await session.prompt("Create tool.py that prints 1, then add a --twice flag, with tests");
+	await session.agent.waitForIdle();
+
+	assert.match(views[0], /GOAL: «Create tool\.py.*» · UNDERSTAND: nobody can answer questions in this run/);
+	assert.match(views[1], /\[pi-micro gate\] Nothing can change yet\. UNDERSTAND/);
+	assert.match(views[2], /Brief recorded[\s\S]*CHECK now: FAILING \(exit 5\)\nno tests ran[\s\S]*NEXT: PLAN: call agenda op=plan/);
+	assert.match(views[3], /NEXT: STEP 1\/2 «MVP: tool\.py prints 1» · TEST: write a test that fails until this step works/, "object plan items are accepted");
+	assert.match(views[4], /\[pi-micro gate\] Not changed: tool\.py is code, and this step has no failing test yet/);
+	assert.match(views[5], /\[pi-micro\] CHECK FAILING \(exit 1\):\nFAILED tests\/test_tool\.py[\s\S]*NEXT: STEP 1\/2 .* · BUILD: make the check pass/);
+	assert.match(views[6], /CHECK passing\. Step 1 «MVP: tool\.py prints 1» is done \(closed by the harness\)\.\nNEXT: STEP 2\/2 «add --twice» · TEST/);
+	assert.match(views[7], /Not closed: TEST comes first/);
+	assert.match(views[8], /CHECK FAILING \(exit 1\)[\s\S]*1 failed, 1 passed[\s\S]*BUILD/);
+	assert.match(views[9], /Step 2 «add --twice» is done[\s\S]*\[pi-micro REVIEW\] Goal \(verbatim\): «Create tool\.py[\s\S]*C1\. it works as asked\nC2\. a check passes/);
+	assert.match(views[9], /· REVIEW: every step passes/);
+	assert.equal(faux.getPendingResponseCount(), 0, "no follow-up after the review answer");
+	assert.equal(checks.length, 5, "once at the brief, then once per change");
+	assert.ok(readFileSync(join(cwd, "tool.py"), "utf8").includes("twice"));
+	const kinds = events().map((e) => e.event);
+	assert.equal(kinds.filter((k) => k === "step_done").length, 2);
+	assert.ok(kinds.includes("goal") && kinds.includes("gate_block") && kinds.includes("check"));
+	assert.ok(!kinds.includes("skills") && !kinds.includes("steer"), "no prompt injections beyond the phase line");
+	const persisted = session.sessionManager.getEntries().filter((e) => e.type === "custom" && e.customType === "pi-micro-state");
+	assert.ok(persisted.length >= 2, "agenda state persisted to the session");
+});
+
+test("bug fix (headless): a failing test makes step 1 a BUILD step; three failed changes bring the debug instruction", async (t) => {
+	const { session, faux, cwd } = await harness(t, {
+		check: async (_c, dir) => (readFileSync(join(dir, "calc.py"), "utf8").includes("a + b") ? summarize(0, "1 passed", 1) : summarize(1, "assert add(1, 2) == 3\n1 failed", 1)),
+	});
+	mkdirSync(join(cwd, "tests"));
+	writeFileSync(join(cwd, "tests", "test_calc.py"), "from calc import add\ndef test_add(): assert add(1, 2) == 3\n");
+	writeFileSync(join(cwd, "calc.py"), "def add(a, b):\n    return a - b\n");
+	const { views, step } = recorder();
+	const swap = (from: string, to: string) => step(() => call("edit", { path: "calc.py", edits: [{ oldText: from, newText: to }] }));
+	faux.setResponses([
+		step(() => call("brief", BRIEF)),
+		step(() => call("agenda", { op: "plan", items: ["fix add"] })),
+		step(() => call("read", { path: "calc.py" })),
+		swap("a - b", "a * b"),
+		swap("a * b", "a / b"),
+		swap("a / b", "b - a"),
+		swap("b - a", "a + b"),
+		step(() => say("C1 and C2: add returns the sum; tests/test_calc.py passes.")),
+	]);
+	await session.prompt("The test in tests/test_calc.py fails. Fix calc.py");
+	await session.agent.waitForIdle();
+	assert.match(views[1], /CHECK now: FAILING \(exit 1\)\nassert add\(1, 2\) == 3/, "the failure is reproduced by the harness before any change");
+	assert.match(views[2], /NEXT: STEP 1\/1 «fix add» · BUILD: make the check pass/, "an existing failing test: no new test needed");
+	assert.doesNotMatch(views[5], /still fails: stop editing/);
+	assert.match(views[6], /BUILD: .*3 changes and the check still fails: stop editing, read the failure, name its cause in one line/);
+	assert.match(views[7], /CHECK passing\. Step 1 «fix add» is done/);
+	assert.equal(faux.getPendingResponseCount(), 0);
+});
+
+test("headless stops: a build request that stops early is sent back, at most twice; a question is a finished request", async (t) => {
+	const { session, faux, events } = await harness(t);
+	const { views, step } = recorder();
+	faux.setResponses([
+		step(() => call("write", { path: "tool.py", content: "print(1)\n" })),
+		step(() => say("Should I use argparse or sys.argv?")),
+		step(() => say("I will start soon.")),
+		step(() => say("Still thinking.")),
+	]);
+	await session.prompt("Create tool.py that prints the number one");
+	await session.agent.waitForIdle();
+	assert.match(views[2], /\[pi-micro\] Not finished\. Nobody can answer questions in this run: decide, note it, continue\. UNDERSTAND/);
+	assert.match(views[3], /\[pi-micro\] Not finished\. UNDERSTAND/);
+	assert.equal(faux.getPendingResponseCount(), 0);
+	assert.equal(events().filter((e) => e.event === "gate_followup").length, 2, "capped at two per request");
+});
+
+test("a tool call written as text is sent back: it never ran (seen live on the bug-fix project)", async (t) => {
+	const { session, faux } = await harness(t);
+	const { views, step } = recorder();
+	faux.setResponses([
+		step(() => say('I will call brief first.\n```python\nbrief(\n    summary="Fix roman.py",\n    check="python3 -m pytest -q"\n)\n```')),
+		step(() => call("brief", BRIEF)),
+		step(() => say("Brief done.")),
+		step(() => call("agenda", { op: "plan", items: ["fix it"] })),
+		step(() => call("agenda", { op: "block", note: "test stops here" })),
+		step(() => say("C1, C2: blocked on purpose in this test.")),
+	]);
+	await session.prompt("The tests in test_roman.py fail. Fix roman.py");
+	await session.agent.waitForIdle();
+	assert.match(views[1], /\[pi-micro\] Your reply contains a brief call written as text\. Text does not run: make the brief tool call itself\./);
+	assert.match(views[3], /\[pi-micro\] Not finished\. PLAN/, "a brief exists, so stopping before the plan is sent back");
+	assert.equal(faux.getPendingResponseCount(), 0);
+});
+
+test("a reply cut off at the output limit is explained once", async (t) => {
+	const { session, faux } = await harness(t);
+	const { views, step } = recorder();
+	faux.setResponses([
+		step(() => call("brief", BRIEF)),
+		step(() => call("agenda", { op: "plan", items: ["write the tool"] })),
+		step(() => fauxAssistantMessage(fauxToolCall("write", { content: "print(1)\n" }), { stopReason: "length" })),
+		step(() => call("write", { path: "tests/test_tool.py", content: "def test_x(): ...\n" })),
+		step(() => call("agenda", { op: "block", note: "stopping the test here" })),
+		step(() => say("Stopped.")),
+	]);
+	await session.prompt("Create tool.py that prints the number one, with a test");
+	await session.agent.waitForIdle();
+	assert.match(views[3], /\[pi-micro watchdog\] Your last reply hit the output limit/);
+	assert.doesNotMatch(views[4], /hit the output limit/, "said once per cut-off reply");
+});
+
+test("understand first (UI): questions are capped at 3, the user corrects the brief, the plan comes before any change", async (t) => {
+	const answers = ["No, let me correct it", "Yes, that's what I want: start"];
+	const titles: string[] = [];
+	const ui = fakeUI({
+		select: (title: unknown) => (titles.push(String(title)), answers.shift()),
+		input: () => "ids must never be reused",
+	});
+	const { session, faux, events } = await harness(t, { ui });
+	const { views, step } = recorder();
+	const draft = { summary: "A todo CLI in todo.py that adds, lists and removes tasks stored in tasks.json.", criteria: ["add prints the new id", "list shows all tasks"], check: "python3 -m pytest -q" };
+	faux.setResponses([
+		step(() => call("bash", { command: "cat > todo.py << 'EOF'\nprint(1)\nEOF" })),
+		step(() => call("bash", { command: "ls -la" })),
+		step(() => say("1. Where are tasks stored? 2. Reuse ids? 3. Priorities? 4. Colors?")),
+		step(() => say("1. Where are tasks stored? 2. Should ids be reused after removal?")),
+		step(() => call("brief", draft)),
+		step(() => call("brief", { ...draft, criteria: [...draft.criteria, "ids are never reused"] })),
+		step(() => call("write", { path: "todo.py", content: "print(1)\n" })),
+		step(() => say("Brief agreed.")),
+		step(() => call("agenda", { op: "plan", items: ["MVP: add and list"] })),
+		step(() => say("Next: the test for add and list.")),
+	]);
+	await session.prompt("Build a small todo CLI please");
+	await session.agent.waitForIdle();
+	await session.prompt("tasks.json in the current folder; you decide the rest");
+	await until(() => faux.getPendingResponseCount() === 0);
+	await session.agent.waitForIdle();
+	assert.match(views[1], /\[pi-micro gate\] Nothing can change yet\. UNDERSTAND: unclear what to build\? Ask at most 3 numbered questions/);
+	assert.match(views[2], /total/, "read-only commands run before the brief");
+	assert.match(views[3], /\[pi-micro\] At most 3 questions/);
+	assert.match(views[5], /did not confirm the brief\. Their correction: «ids must never be reused»/);
+	assert.match(titles[1], /C3\. ids are never reused/);
+	assert.match(views[6], /Brief confirmed by the user[\s\S]*NEXT: PLAN/);
+	assert.match(views[7], /\[pi-micro gate\] Nothing can change yet\. PLAN/);
+	assert.match(views[8], /\[pi-micro\] Not finished\. PLAN/, "a status report without a question is not a stop");
+	assert.match(views[9], /NEXT: STEP 1\/1 «MVP: add and list» · TEST/);
+	assert.deepEqual(events().filter((e) => e.event === "brief").map((e) => e.confirmed), [false, true]);
+});
+
+for (const ui of [true, false]) {
+	test(`watchdog (${ui ? "UI: abort + resume" : "headless: steer in-run"}): runaway thinking is cut short`, async (t) => {
+		const { session, faux, events } = await harness(t, { ui, env: { PI_MICRO_THINK_BUDGET: "600" } });
+		let resumed = "";
+		faux.setResponses([
+			fauxAssistantMessage([fauxThinking("Let me consider the options carefully. ".repeat(80)), fauxText("Maybe src/.")]),
+			((ctx: Context) => {
+				resumed = allSeen(ctx);
+				return say("Short answer: the layout is src/ and tests/.");
+			}) as never,
+		]);
+		await session.prompt("Explain the layout of this repository briefly please");
+		if (ui) await until(() => faux.getPendingResponseCount() === 0);
+		// Headless must finish inside the prompt() call, or print mode would exit first.
+		assert.equal(faux.getPendingResponseCount(), 0);
+		await session.agent.waitForIdle();
+		assert.match(resumed, ui ? /\[pi-micro watchdog\] Your previous reply was stopped: thinking passed 600 chars/ : /\[pi-micro watchdog\] Your last reasoning ran too long/);
+		assert.equal(session.thinkingLevel, "low", "thinking stepped down one level for the retry");
+		const w = events().find((e) => e.event === "watchdog");
+		assert.equal(w?.mode, ui ? "abort" : "steer");
+		const last = session.state.messages.at(-1) as { role: string; content: Array<{ text?: string }> };
+		assert.match(last.content.map((c) => c.text ?? "").join(""), /Short answer/);
+	});
+}
+
+test("compaction: milestone boundary cut mid-run, then agenda-structured persisted summary", async (t) => {
+	const { session, faux, cwd, events } = await harness(t, { contextWindow: 3000 });
+	writeFileSync(join(cwd, "big.txt"), "line of data\n".repeat(500));
+	let afterCut = "";
+	faux.setResponses([
+		call("agenda", { op: "plan", items: ["inspect data", "summarise"] }),
+		call("read", { path: "big.txt" }),
+		call("agenda", { op: "done", id: "1", note: "500 lines" }),
+		((ctx: Context) => {
+			afterCut = allSeen(ctx);
+			return say("Summary: 500 identical lines.");
+		}) as never,
+	]);
+	await session.prompt("Inspect big.txt and summarise what it contains");
+	await session.agent.waitForIdle();
+	assert.match(afterCut, /\[pi-micro checkpoint/);
+	assert.match(afterCut, /\[x\] 1 inspect data — 500 lines/);
+	assert.doesNotMatch(afterCut, /line of data\nline of data/, "the big read was cut from view");
+	assert.ok(events().some((e) => e.event === "virtual_cut" && e.reason === "milestone"));
+
+	// pi's own threshold compaction ran at agent_end, through pi-micro's summary builder.
+	const result = session.sessionManager.getEntries().find((e) => e.type === "compaction") as { summary: string } | undefined;
+	assert.ok(result, "pi auto-compacted at agent_end");
+	assert.match(result.summary, /## GOAL \(verbatim\)\nInspect big\.txt and summarise what it contains/);
+	assert.match(result.summary, /## AGENDA[\s\S]*\[x\] 1 inspect data — 500 lines[\s\S]*\[>\] 2 summarise/);
+	assert.match(result.summary, /read: big\.txt/);
+});
+
+test("layers can be switched off for A/B runs", async (t) => {
+	const { session, faux } = await harness(t, { env: { PI_MICRO_OFF: "anchor,gates" } });
+	let view = "";
+	faux.setResponses([
+		((ctx: Context) => {
+			view = allSeen(ctx);
+			return call("edit", { path: "nope.py", edits: [{ oldText: "a", newText: "b" }] });
+		}) as never,
+		say("done"),
+	]);
+	await session.prompt("Add a feature to nope.py please");
+	await session.agent.waitForIdle();
+	assert.doesNotMatch(view, /pi-micro/);
+	assert.equal(faux.getPendingResponseCount(), 0, "no follow-up from disabled gates");
+});
+
+for (const ui of [true, false]) {
+	test(`replies are capped at 100 words (${ui ? "UI: stopped and resumed" : "headless: recorded only"})`, async (t) => {
+		const { session, faux, events } = await harness(t, { ui });
+		let resumed = "";
+		faux.setResponses([
+			say(`${"This explanation goes on and on. ".repeat(30)}\n\`\`\`py\n${"x = 1\n".repeat(200)}\`\`\``),
+			((ctx: Context) => {
+				resumed = allSeen(ctx);
+				return say("src/ holds the code, tests/ the tests.");
+			}) as never,
+		]);
+		await session.prompt("Explain the layout of this repository please");
+		if (ui) await until(() => faux.getPendingResponseCount() === 0);
+		await session.agent.waitForIdle();
+		const long = events().find((e) => e.event === "long_reply");
+		assert.equal(long?.mode, ui ? "abort" : "log");
+		if (ui) assert.match(resumed, /Your reply passed 100 words and was stopped/);
+		else assert.equal(faux.getPendingResponseCount(), 1, "headless: no extra turn");
+	});
+}
+
+test("thinking is capped at the server for local reasoning models only", () => {
+	const local = { api: "openai-completions", baseUrl: "http://127.0.0.1:8081/v1", reasoning: true };
+	assert.deepEqual(withThinkingCap(local, { model: "g", messages: [] }), { model: "g", messages: [], thinking_budget_tokens: 4096 });
+	assert.equal(withThinkingCap({ ...local, baseUrl: "https://openrouter.ai/api/v1" }, { model: "g" }), undefined, "remote APIs reject unknown fields");
+	assert.equal(withThinkingCap({ ...local, reasoning: false }, { model: "g" }), undefined);
+	assert.equal(withThinkingCap(local, { model: "g", thinking_budget_tokens: 99 }), undefined, "an explicit budget wins");
+});

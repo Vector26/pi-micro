@@ -1,0 +1,5 @@
+# Fibonacci, recursively
+def fib(n) = if n < 2 then n else fib(n - 1) + fib(n - 2)
+let n = 15
+fib(n)          # 610
+fib(n) / 10     # 61.0

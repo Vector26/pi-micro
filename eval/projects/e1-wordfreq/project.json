@@ -1,0 +1,8 @@
+{
+  "id": "e1-wordfreq",
+  "level": "easy",
+  "weight": 1,
+  "title": "Word frequency CLI (new file from a spec)",
+  "timeout_s": 900,
+  "prompt": "Create wordfreq.py, a command-line tool: `python3 wordfreq.py FILE [--top N] [--min-len L]` counts the words in FILE.\n- A word is a run of ASCII letters (a-z, A-Z). Everything else separates words, so \"don't\" is the two words \"don\" and \"t\". Words are compared case-insensitively and printed in lowercase.\n- Print one line per word: `word count`, sorted by count (highest first), then alphabetically.\n- `--top N` prints only the first N lines (default: all). `--min-len L` ignores words shorter than L letters (default 1).\n- If FILE does not exist, print `error: file not found: FILE` to stderr and exit with code 1.\n- Also provide a function `count_words(text, min_len=1)` that returns a dict mapping word to count.\nWrite tests in test_wordfreq.py and run them. sample.txt is there to try it on."
+}

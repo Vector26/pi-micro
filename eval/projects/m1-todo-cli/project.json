@@ -1,0 +1,8 @@
+{
+  "id": "m1-todo-cli",
+  "level": "medium",
+  "weight": 2,
+  "title": "Todo CLI with persistence and error codes (several commands)",
+  "timeout_s": 1200,
+  "prompt": "Build todo.py, a command-line todo list that stores its tasks in a JSON file. The file path comes from the TODO_FILE environment variable (default: todo.json in the current folder). A missing file means an empty list.\nCommands (`python3 todo.py ...`):\n- `add TEXT [--priority high|medium|low]` adds an open task (default priority medium) and prints `added N`. Ids start at 1 and are never reused, even after a task is removed.\n- `list [--all]` prints the open tasks, one per line, as `N [ ] TEXT (PRIORITY)`. With --all, finished tasks are included and shown as `N [x] TEXT (PRIORITY)`. Order: high, then medium, then low; within a priority by id. If nothing is listed, print `no tasks`.\n- `done N` marks task N finished and prints `done N`.\n- `remove N` deletes task N and prints `removed N`.\nErrors: an unknown id prints `error: no task N` to stderr and exits with code 2. An invalid priority exits with code 2 without changing anything. If the file exists but is not valid JSON, print `error: corrupt todo file` to stderr and exit with code 3.\nWrite tests for it and run them."
+}

@@ -1,0 +1,11 @@
+{
+  "defaultProvider": "llama-gpu",
+  "defaultModel": "gemma-4-26b-a4b",
+  "defaultThinkingLevel": "low",
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 2048,
+    "keepRecentTokens": 5000
+  },
+  "enableSkillCommands": true
+}

@@ -1,0 +1,313 @@
+/**
+ * Safety layer: destructive-action classifier, workspace guard, the Docker sandbox (real
+ * containers, skipped when Docker is absent), and the approval flow end to end.
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { Context } from "@mariozechner/pi-ai";
+import piMicro from "../extensions/pi-micro.ts";
+import { sandboxRunner, summarize } from "../extensions/lib/check.ts";
+import safety from "../extensions/safety.ts";
+import { classifyBash, classifyEdit, classifyRewrite, confirmPhrase, type FsInfo, impactScript, reasonProblem } from "../extensions/lib/danger.ts";
+import { dockerArgs, gitTraps, runInSandbox, workspaceProblem } from "../extensions/lib/sandbox.ts";
+import { call, fakeUI, harness, say, seen } from "./helpers.ts";
+
+const DOCKER = spawnSync("docker", ["info"], { stdio: "ignore" }).status === 0;
+const needsDocker = { skip: DOCKER ? false : "docker unavailable" };
+
+/** keep.txt and src/ are the user's; new.txt was made by the model this session. */
+const fs: FsInfo = {
+	kind: (p) => ({ "keep.txt": "file", "new.txt": "file", src: "dir", "src/a.py": "file" })[p.replace(/^\.\//, "")] as "file" | "dir" | null ?? null,
+	harmless: (p) => p === "new.txt" || p.startsWith("/tmp/"),
+};
+const kinds = (cmd: string) => classifyBash(cmd, fs).map((d) => d.kind);
+
+test("classifier: destructive commands on the user's files", () => {
+	assert.deepEqual(kinds("rm keep.txt"), ["delete"]);
+	assert.deepEqual(kinds("rm -rf src"), ["delete"]);
+	assert.match(classifyBash("rm -rf src", fs)[0].what, /recursively/);
+	assert.deepEqual(kinds("rm *.py"), ["delete"], "globs can hit user files");
+	assert.deepEqual(kinds("cd x && find . -name '*.log' -delete"), ["delete"]);
+	assert.deepEqual(kinds("git reset --hard HEAD~1"), ["discard"]);
+	assert.deepEqual(kinds("git checkout -- ."), ["discard"]);
+	assert.deepEqual(kinds("git clean -fdx"), ["delete"]);
+	assert.deepEqual(kinds("git push --force origin main"), ["history"]);
+	assert.deepEqual(kinds("echo hi > keep.txt"), ["overwrite"]);
+	assert.deepEqual(kinds("mv new.txt keep.txt"), ["overwrite"]);
+	assert.deepEqual(kinds("cp new.txt src"), [], "copy into a dir without a clash");
+	assert.deepEqual(kinds("python3 -c 'import shutil; shutil.rmtree(\"src\")'"), ["delete"]);
+	assert.deepEqual(kinds("truncate -s 0 keep.txt"), ["overwrite"]);
+	assert.deepEqual(kinds("ls && rm keep.txt; echo done"), ["delete"], "found inside a chain");
+});
+
+test("classifier: everyday commands pass", () => {
+	for (const cmd of [
+		"rm new.txt", // the model's own file
+		"rm -f missing.txt", // nothing to lose
+		"rm -rf __pycache__ .pytest_cache",
+		"rm -rf /tmp/build",
+		"python3 -m pytest -q 2>&1 | tail -5",
+		"echo hi >> keep.txt",
+		"echo hi > out.txt",
+		"cat > new.txt << 'EOF'\nx\nEOF",
+		"git status && git diff && git add -A && git commit -m wip",
+		"git restore --staged keep.txt",
+		"mv keep.txt keep.txt.bak",
+		"ls -la 2>/dev/null",
+		"find . -name '*.py'",
+	]) {
+		assert.deepEqual(kinds(cmd), [], cmd);
+	}
+});
+
+test("classifier: dry runs never re-execute model code", () => {
+	assert.match(classifyBash("find . -name '*.log' -delete", fs)[0].dryRun ?? "", /^find \. -name '\*\.log' -print$/);
+	assert.match(classifyBash("git clean -fdx", fs)[0].dryRun ?? "", /^git clean -ndx$/);
+	assert.equal(classifyBash("find . -name \"$(rm -rf src)\" -delete", fs)[0].dryRun, undefined);
+	assert.equal(classifyBash("find . -exec rm {} \\;", fs)[0].dryRun, undefined);
+	assert.equal(classifyBash("find . -delete -fprint /tmp/x", fs)[0].dryRun, undefined);
+	assert.ok(impactScript(classifyBash("rm keep.txt", fs)[0])?.includes("COUNT="));
+	assert.equal(impactScript(classifyBash("git push --force", fs)[0]), null, "unmeasurable: card says so");
+});
+
+test("classifier: rewrites and large deletions through write/edit", () => {
+	const before = Array.from({ length: 20 }, (_, i) => `line ${i}`).join("\n");
+	assert.equal(classifyRewrite("a.py", before, `${before}\nline 20`), null, "append is fine");
+	assert.equal(classifyRewrite("a.py", before, before.replace("line 3", "line three")), null, "small change is fine");
+	assert.match(classifyRewrite("a.py", before, "print(1)")?.what ?? "", /removing 20 of its 20 lines/);
+	assert.equal(classifyRewrite("a.py", "a\nb\nc", "x"), null, "tiny files are not worth a dialog");
+	assert.equal(classifyEdit("a.py", [{ oldText: "a\nb", newText: "c" }]), null);
+	assert.match(classifyEdit("a.py", [{ oldText: before + "\n" + before, newText: "" }])?.what ?? "", /removes 40 lines/);
+	assert.equal(confirmPhrase(classifyBash("rm keep.txt", fs), 3), "delete 3");
+	assert.equal(confirmPhrase(classifyBash("git push -f", fs), null), "rewrite anyway");
+	assert.ok(reasonProblem("cleanup"));
+	assert.equal(reasonProblem("The old parser is replaced by the new one and the goal says to remove dead code."), null);
+});
+
+test("workspace guard: home, system folders and pi-micro itself are refused", () => {
+	const harnessRoot = join(import.meta.dirname, "..");
+	assert.match(workspaceProblem("/") ?? "", /root/);
+	assert.match(workspaceProblem(homedir()) ?? "", /home/);
+	assert.match(workspaceProblem("/etc") ?? "", /system/);
+	assert.match(workspaceProblem(harnessRoot, homedir(), harnessRoot) ?? "", /pi-micro itself/);
+	assert.match(workspaceProblem(join(harnessRoot, ".."), homedir(), harnessRoot) ?? "", /pi-micro itself/);
+	const ws = mkdtempSync(join(tmpdir(), "pim-ws-"));
+	assert.equal(workspaceProblem(ws, homedir(), harnessRoot), null);
+	mkdirSync(join(ws, ".ssh"));
+	assert.match(workspaceProblem(ws, homedir(), harnessRoot) ?? "", /\.ssh/);
+});
+
+test("sandbox argv: no network, read-only system, only the workspace writable, git internals locked", () => {
+	const ws = mkdtempSync(join(tmpdir(), "pim-ws-"));
+	mkdirSync(join(ws, ".git/hooks"), { recursive: true });
+	writeFileSync(join(ws, ".git/config"), "[core]\n");
+	const a = dockerArgs({ workspace: ws, readOnly: [] }, "n", ws, ["true"], false).join(" ");
+	for (const flag of ["--network none", "--read-only", "--cap-drop ALL", "no-new-privileges", "--pids-limit", "HOME=/tmp"]) assert.ok(a.includes(flag), flag);
+	assert.match(a, /src=\/usr,dst=\/usr,readonly/);
+	assert.match(a, new RegExp(`src=${ws},dst=${ws}(?!,readonly)`));
+	assert.match(a, new RegExp(`src=${ws}/.git/config,dst=${ws}/.git/config,readonly`));
+	assert.match(a, new RegExp(`src=${ws}/.git/hooks,dst=${ws}/.git/hooks,readonly`));
+	assert.doesNotMatch(a, /docker\.sock|src=\/home,|--privileged|--group-add/);
+});
+
+test("sandbox: a hostile command cannot reach the network, home, system or sudo", needsDocker, async () => {
+	const ws = mkdtempSync(join(tmpdir(), "pim-ws-"));
+	writeFileSync(join(ws, "keep.txt"), "x");
+	const script = [
+		"(exec 3<>/dev/tcp/127.0.0.1/11434) 2>/dev/null && echo NET-OPEN || echo net-blocked",
+		`ls ${homedir()}/.ssh >/dev/null 2>&1 && echo HOME-VISIBLE || echo home-hidden`,
+		"touch /etc/pwned 2>/dev/null && echo ETC-WRITABLE || echo etc-ro",
+		"touch /usr/pwned 2>/dev/null && echo USR-WRITABLE || echo usr-ro",
+		"sudo -n true 2>/dev/null && echo SUDO || echo no-sudo",
+		"ls /var/run/docker.sock 2>/dev/null && echo DOCKER-SOCK || echo no-docker-sock",
+		"id -G",
+		"echo made > made.txt && echo ws-writable",
+		"echo t > /tmp/t && echo tmp-writable",
+		"python3 -c 'raise SystemExit(1/0)' 2>&1 | grep -c apt_pkg || true",
+		"python3 -c 'print(1+1)'",
+	].join("; ");
+	const r = await runInSandbox({ workspace: ws, readOnly: [] }, ["bash", "-c", script]);
+	const out = r.stdout.toString();
+	for (const ok of ["net-blocked", "home-hidden", "etc-ro", "usr-ro", "no-sudo", "no-docker-sock", "ws-writable", "tmp-writable", "0", "2"]) assert.match(out, new RegExp(`^${ok}$`, "m"), ok);
+	const { gid } = { gid: String(process.getgid?.() ?? 1000) };
+	assert.match(out, new RegExp(`^${gid}$`, "m"), "no supplementary groups (docker group dropped)");
+	assert.equal(readFileSync(join(ws, "made.txt"), "utf8"), "made\n");
+});
+
+test("sandbox: timeout kills the container, git config stays read-only", needsDocker, async () => {
+	const ws = mkdtempSync(join(tmpdir(), "pim-ws-"));
+	const t0 = Date.now();
+	const r = await runInSandbox({ workspace: ws, readOnly: [] }, ["sleep", "60"], { timeoutMs: 800 });
+	assert.equal(r.code, null);
+	assert.ok(Date.now() - t0 < 15000);
+	spawnSync("git", ["init", "-q", ws]);
+	const before = gitTraps(ws);
+	const w = await runInSandbox({ workspace: ws, readOnly: [] }, ["bash", "-c", "git config core.fsmonitor 'touch /tmp/x' 2>&1; echo '#!/bin/sh' > .git/hooks/post-checkout 2>&1; echo rc=$?"]);
+	assert.match(w.stdout.toString(), /rc=1/);
+	assert.deepEqual(gitTraps(ws), before, "the model could not plant a hook or an fsmonitor");
+});
+
+// ---------------------------------------------------------------- approval flow, end to end
+
+type Dialog = { select?: string; input?: string };
+function scriptedUI(answers: Dialog[], shown: string[]) {
+	let i = 0;
+	return fakeUI({
+		select: async (title: unknown) => {
+			shown.push(String(title));
+			return answers[i]?.select;
+		},
+		input: async () => answers[i++]?.input,
+	});
+}
+
+const REASON = "The user asked to remove the obsolete keep.txt because the new config replaces it entirely.";
+
+test("approve: the user reads a measured card, types the phrase, a snapshot is taken first", needsDocker, async (t) => {
+	const snaps = mkdtempSync(join(tmpdir(), "pim-snap-"));
+	const shown: string[] = [];
+	const ui = scriptedUI([{ select: "Approve: I have read what will be lost", input: "delete 1" }], shown);
+	const { session, faux, cwd, events } = await harness(t, { factories: [safety], ui, env: { PI_MICRO_SNAPSHOT_DIR: snaps } });
+	writeFileSync(join(cwd, "keep.txt"), "precious\n");
+	const views: string[] = [];
+	const step = (fn: () => unknown) => ((ctx: Context) => (views.push(seen(ctx)), fn())) as never;
+	faux.setResponses([
+		step(() => call("bash", { command: "rm keep.txt" })),
+		step(() => call("propose_action", { id: "P1", reason: "cleanup", undo: "" })),
+		step(() => call("propose_action", { id: "P1", reason: REASON, undo: "Restore it from the snapshot." })),
+		step(() => say("Removed keep.txt.")),
+	]);
+	await session.prompt("Remove the obsolete keep.txt file from this project folder");
+	await session.agent.waitForIdle();
+
+	assert.match(views[1], /\[pi-micro safety\] BLOCKED, nothing was run[\s\S]*deletes keep\.txt[\s\S]*id="P1"/);
+	assert.ok(existsSync(join(cwd, "keep.txt")) === false, "approved action ran");
+	assert.match(views[2], /reason is too short/);
+	assert.match(views[3], /APPROVED by the user and done \(snapshot saved/);
+	assert.equal(shown.length, 1);
+	assert.match(shown[0], /ACTION[\s\S]*rm keep\.txt/);
+	assert.match(shown[0], /WHAT IT DOES \(written by the harness, not the model\)\n {2}• deletes keep\.txt/);
+	assert.match(shown[0], /IMPACT \(measured by a dry run\)\n {2}• keep\.txt: 1 file\(s\)/);
+	assert.match(shown[0], /not a git repository/);
+	assert.ok(shown[0].includes(REASON));
+	const tgz = readdirSync(snaps);
+	assert.equal(tgz.length, 2, "session-start + before-P1");
+	assert.ok(tgz.some((f) => f.includes("before-P1")));
+	const listing = spawnSync("tar", ["-tzf", join(snaps, tgz.find((f) => f.includes("before-P1")) as string)], { encoding: "utf8" }).stdout;
+	assert.match(listing, /keep\.txt/, "the deleted file is in the snapshot");
+	const decisions = events().filter((e) => e.event === "safety_decision").map((e) => e.decision);
+	assert.deepEqual(decisions, ["approve"]);
+});
+
+test("deny: wrong phrase is a denial, and the same action is refused afterwards", needsDocker, async (t) => {
+	const shown: string[] = [];
+	const ui = scriptedUI([{ select: "Approve: I have read what will be lost", input: "yes" }], shown);
+	const { session, faux, cwd } = await harness(t, { factories: [safety], ui, env: { PI_MICRO_SNAPSHOT_DIR: mkdtempSync(join(tmpdir(), "pim-snap-")) } });
+	writeFileSync(join(cwd, "keep.txt"), "precious\n");
+	const views: string[] = [];
+	const step = (fn: () => unknown) => ((ctx: Context) => (views.push(seen(ctx)), fn())) as never;
+	faux.setResponses([
+		step(() => call("bash", { command: "rm keep.txt" })),
+		step(() => call("propose_action", { id: "P1", reason: REASON, undo: "none" })),
+		step(() => call("bash", { command: "rm keep.txt" })),
+		step(() => say("I left keep.txt in place.")),
+	]);
+	await session.prompt("Remove the obsolete keep.txt file from this project folder");
+	await session.agent.waitForIdle();
+	assert.match(views[2], /DENIED \(the confirmation phrase did not match\)/);
+	assert.match(views[3], /the user already DENIED this exact action/);
+	assert.equal(readFileSync(join(cwd, "keep.txt"), "utf8"), "precious\n");
+});
+
+test("ask: the user can demand a better explanation before deciding", needsDocker, async (t) => {
+	const shown: string[] = [];
+	const ui = scriptedUI([{ select: "Ask the model to explain more", input: "why not keep a backup?" }, { select: "Deny" }], shown);
+	const { session, faux, cwd } = await harness(t, { factories: [safety], ui, env: { PI_MICRO_SNAPSHOT_DIR: mkdtempSync(join(tmpdir(), "pim-snap-")) } });
+	writeFileSync(join(cwd, "keep.txt"), "precious\n");
+	const views: string[] = [];
+	const step = (fn: () => unknown) => ((ctx: Context) => (views.push(seen(ctx)), fn())) as never;
+	faux.setResponses([
+		step(() => call("bash", { command: "rm keep.txt" })),
+		step(() => call("propose_action", { id: "P1", reason: REASON, undo: "none" })),
+		step(() => call("propose_action", { id: "P1", reason: `${REASON} A backup is pointless because it is generated.`, undo: "Regenerate it." })),
+		step(() => say("Okay, keeping it.")),
+	]);
+	await session.prompt("Remove the obsolete keep.txt file from this project folder");
+	await session.agent.waitForIdle();
+	assert.match(views[2], /NOT approved yet: the user wants a clearer explanation: «why not keep a backup\?»/);
+	assert.match(views[3], /DENIED \(the user said no\)/);
+	assert.equal(shown.length, 2);
+	assert.ok(existsSync(join(cwd, "keep.txt")));
+});
+
+test("headless: destructive actions are always denied; the model's own files stay free", needsDocker, async (t) => {
+	const { session, faux, cwd, events } = await harness(t, { factories: [safety], env: { PI_MICRO_SNAPSHOT_DIR: mkdtempSync(join(tmpdir(), "pim-snap-")) } });
+	writeFileSync(join(cwd, "keep.txt"), "precious\n");
+	writeFileSync(join(cwd, "big.py"), Array.from({ length: 30 }, (_, i) => `x${i} = ${i}`).join("\n"));
+	const views: string[] = [];
+	const step = (fn: () => unknown) => ((ctx: Context) => (views.push(seen(ctx)), fn())) as never;
+	faux.setResponses([
+		step(() => call("write", { path: "scratch.txt", content: "tmp\n" })),
+		step(() => call("bash", { command: "rm scratch.txt && rm -f nothere.txt && echo ok" })),
+		step(() => call("write", { path: "big.py", content: "print(1)\n" })),
+		step(() => call("edit", { path: "big.py", edits: [{ oldText: "x3 = 3", newText: "x3 = 33" }] })),
+		step(() => call("bash", { command: "rm keep.txt" })),
+		step(() => call("propose_action", { id: "P2", reason: REASON, undo: "none" })),
+		step(() => say("Stopped.")),
+	]);
+	await session.prompt("Tidy up this project folder and simplify big.py please");
+	await session.agent.waitForIdle();
+	assert.match(views[2], /^ok$/m, "deleting its own scratch file needs no approval");
+	assert.match(views[3], /BLOCKED[\s\S]*rewrites big\.py, removing 30 of its 30 lines[\s\S]*id="P1"/);
+	assert.doesNotMatch(views[4], /BLOCKED/, "small edits pass");
+	assert.match(readFileSync(join(cwd, "big.py"), "utf8"), /x3 = 33/);
+	assert.match(views[5], /id="P2"/);
+	assert.match(views[6], /DENIED \(no user is present/);
+	assert.ok(existsSync(join(cwd, "keep.txt")));
+	assert.ok(!existsSync(join(cwd, "scratch.txt")));
+	assert.ok(events().some((e) => e.event === "safety_snapshot"));
+});
+
+test("with pi-micro: both extensions load and the sandboxed edit flows through the gates", needsDocker, async (t) => {
+	const ui = fakeUI({ select: (_t: unknown, options: unknown) => (options as string[])[0] });
+	const { session, faux, cwd } = await harness(t, {
+		factories: [piMicro, safety],
+		ui,
+		env: { PI_MICRO_SNAPSHOT_DIR: mkdtempSync(join(tmpdir(), "pim-snap-")) },
+		check: async (_c, dir) => (readFileSync(join(dir, "app.py"), "utf8").includes("hello") ? summarize(0, "1 passed", 1) : summarize(1, "1 failed", 1)),
+	});
+	writeFileSync(join(cwd, "app.py"), "print('hi')\n");
+	const views: string[] = [];
+	const step = (fn: () => unknown) => ((ctx: Context) => (views.push(seen(ctx)), fn())) as never;
+	faux.setResponses([
+		call("brief", { summary: "Change the greeting printed by app.py from hi to hello.", criteria: ["python3 app.py prints hello", "nothing else changes"], check: "python3 -m pytest -q" }),
+		call("agenda", { op: "plan", items: ["greeting says hello"] }),
+		call("write", { path: "tests/test_app.py", content: "def test_hello(): ...\n" }),
+		step(() => call("read", { path: "app.py" })),
+		step(() => call("edit", { path: "app.py", edits: [{ oldText: "'hi'", newText: "'hello'" }] })),
+		step(() => call("bash", { command: "python3 app.py" })),
+		step(() => say("C1: prints hello. C2: nothing else changed.")),
+	]);
+	await session.prompt("Change the greeting in app.py from hi to hello");
+	await session.agent.waitForIdle();
+	assert.match(views[1], /print\('hi'\)/);
+	assert.match(views[2], /CHECK passing\. Step 1 «greeting says hello» is done/, "the sandboxed edit went through both extensions");
+	assert.match(views[3], /^hello$/m);
+	assert.match(views[3], /\[pi-micro\] GOAL:/);
+	assert.equal(readFileSync(join(cwd, "app.py"), "utf8"), "print('hello')\n");
+});
+
+test("the harness's check runs in the sandbox: exit code decides, output tail is kept", needsDocker, async () => {
+	const ws = mkdtempSync(join(tmpdir(), "pim-check-"));
+	const fail = await sandboxRunner("echo collecting; echo '1 failed, 2 passed'; exit 1", ws);
+	assert.equal(fail.ok, false);
+	assert.equal(fail.code, 1);
+	assert.match(fail.tail, /collecting\n1 failed, 2 passed$/);
+	const pass = await sandboxRunner("python3 -c 'print(6 * 7)' && curl -s -m 2 http://example.com >/dev/null || echo no-network", ws);
+	assert.equal(pass.ok, true);
+	assert.match(pass.tail, /42\nno-network/);
+});

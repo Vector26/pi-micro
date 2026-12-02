@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# pi-micro: pi tuned for local models under 20B: a fixed engineering process (understand, plan, test, build, review) driven by the harness.
+# Safety is always on: every tool runs in a Docker sandbox (no network, only the current folder
+# writable) and destructive actions need the user's typed approval. Run it inside a project folder.
+# Uses its own agent dir (settings, models, sessions) so it never changes the main ~/.pi setup.
+#   pi-micro                         interactive
+#   pi-micro -p "fix the failing test in parser.py"
+# Env: PI_MICRO_PROVIDER / PI_MICRO_MODEL / PI_MICRO_THINKING, PI_MICRO_OFF=anchor,gates (A/B),
+#      PI_MICRO_THINK_BUDGET, PI_MICRO_COMPACT_AT, PI_MICRO_LOG_DIR. See README.md.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+command -v pi >/dev/null 2>&1 || { echo "pi (pi-coding-agent) not found in PATH" >&2; exit 1; }
+docker info >/dev/null 2>&1 || { echo "pi-micro needs Docker for its sandbox (docker info failed)" >&2; exit 1; }
+
+export PI_CODING_AGENT_DIR="${PI_MICRO_AGENT_DIR:-$ROOT/agent}"
+export PI_MICRO_LOG_DIR="${PI_MICRO_LOG_DIR:-$ROOT/logs}"
+export PI_TELEMETRY=0
+
+ARGS=(
+  --no-extensions --no-skills --no-prompt-templates
+  -e "$ROOT/extensions/safety.ts"
+  -e "$ROOT/extensions/pi-micro.ts"
+  --append-system-prompt "$ROOT/prompts/SYSTEM.md"
+  --thinking "${PI_MICRO_THINKING:-low}"
+)
+if [ -n "${PI_MICRO_PROVIDER:-}" ]; then ARGS+=(--provider "$PI_MICRO_PROVIDER"); fi
+if [ -n "${PI_MICRO_MODEL:-}" ]; then
+  ARGS+=(--model "$PI_MICRO_MODEL")
+  # Tuned for models under 20B; pi accepts any id, so say so when the name looks bigger.
+  # MoE names (26b-a4b) count active parameters.
+  size="$(grep -oiE '(^|[^0-9.])a[0-9]+(\.[0-9]+)?b' <<<"$PI_MICRO_MODEL" | head -1 | tr -dc '0-9.')"
+  [ -n "$size" ] || size="$(grep -oiE '[0-9]+(\.[0-9]+)?b' <<<"$PI_MICRO_MODEL" | head -1 | tr -d 'bB')"
+  if [ -n "$size" ] && awk "BEGIN{exit !($size >= 20)}"; then
+    echo "pi-micro: $PI_MICRO_MODEL looks like ${size}B; pi-micro's thresholds are tuned for models under 20B" >&2
+  fi
+fi
+
+exec pi "${ARGS[@]}" "$@"
