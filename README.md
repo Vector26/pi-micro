@@ -214,7 +214,7 @@ sequenceDiagram
 |---|---|---|
 | 📌 **anchor** | ends every LLM call with the goal, the step and the one thing to do; never stored, never piles up | `context` hook |
 | 🧭 **flow** | the phases above, moved by measured facts | `lib/flow.ts` |
-| ⏱️ **watchdog** | thinking over budget or repeating itself: steer to "decide now" and drop one thinking level; a reply cut off at the output limit gets a note to write big files in pieces | `message_update` |
+| ⏱️ **watchdog** | thinking over budget or repeating itself: the reply is stopped and resumed with the end of its reasoning ("act on it"); each stop with no action in between doubles the next budget (up to 4x); one thinking level down where the provider takes levels. Over 4000 chars of text before any tool call is code typed as text: stopped, "write files". A reply cut off at the output limit gets a note to write big files in pieces | `message_update` |
 | 📋 **agenda** | the goal verbatim, later instructions, the plan with one NOW item; survives compaction and resume | `lib/agenda.ts` |
 | ✂️ **aging** | tool output older than the newest 4 is clipped, in steps of 4 so the KV cache stays warm | `lib/compact.ts` |
 | 🗜️ **compact** | mid-run virtual cut at 40-70% fill, replaced by an agenda checkpoint (pi itself only compacts at the end of a run) | `lib/compact.ts` |
@@ -318,6 +318,12 @@ Cells are micro · plain.
   13 minutes without running it. pi-micro's server takes 200 clients and pub/sub, but drops the connection on
   SET, GET and INCR; it was tracing that crash when its second follow-up ran out at 35 minutes. The cap now counts
   only stops without a file change. An earlier run was cut short by a power failure.
+- `redis-20261202-2144` (pi-micro only, after the headless runner): **18/59**. Its log showed where the hour went:
+  replies that typed ~34k chars of code as text until the output limit, 11 minutes of test runs hung on a server
+  that never answered (120 s each), and 19 thinking stops in a row, each just as the reasoning reached its answer
+  (its own test expected the wrong LPUSH count). Fixed after it: headless replies are stopped and resumed,
+  code typed as text is cut early, a stopped reply's reasoning is handed back, and a hung check is cut at 5x its
+  slowest finished run.
 
 </details>
 
@@ -390,8 +396,8 @@ npm test   # = scripts/test.sh, Node >= 22.18
   with `/knowledge`; delete the file to forget.
 - `clone` needs Docker containers to resolve DNS (default bridge network, the host's DNS servers).
 - The anchor, gates and follow-ups act between LLM calls; only the watchdog intervenes mid-reply.
-- The check runs after every change, inside the 120 s sandbox limit: name a fast subset as the brief's check when
-  the full suite takes minutes.
+- The check runs after every change, for at most 5x its slowest finished run (30-120 s): name a fast subset as the
+  brief's check when the full suite takes minutes.
 - Measured on one live model so far (Gemma 4 26B-A4B).
 
 ---
