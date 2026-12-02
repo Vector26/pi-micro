@@ -98,6 +98,8 @@ export const RUNNER = "pi-micro:runner";
 /** Text chars before any tool call that mean the reply is writing code as text (seen live: 34k chars, cut at the output limit). */
 const TEXT_CAP = 4000;
 const CODE_AS_TEXT = "the reply was writing code as text";
+/** Chars of a stopped reply's reasoning handed back: pi drops a stopped reply, conclusion included. */
+const THINK_TAIL = 1000;
 
 /** The request payload with a thinking cap, or undefined to leave it as it is. */
 export function withThinkingCap(model: unknown, payload: unknown): Record<string, unknown> | undefined {
@@ -168,6 +170,11 @@ export default function piMicro(pi: ExtensionAPI) {
 	let quiet = false; // watchdog already fired for this message
 	let pendingGate = ""; // follow-up queued at turn_end, not yet seen delivered
 	let trips = 0;
+	// Watchdog stops since the last tool result. Each one doubles the next thinking budget (up to 4x): a limit that
+	// trips again and again with no action in between is too small for the problem (seen live: 19 stops in a row on
+	// Redis, each one just as the reasoning reached its answer).
+	let stalls = 0;
+	let stoppedAt = ""; // the end of the stopped reply's reasoning, for the resume
 	let savedThinking: (typeof THINK_LEVELS)[number] | undefined;
 
 	function log(event: string, data: Record<string, unknown> = {}): void {
@@ -310,6 +317,7 @@ export default function piMicro(pi: ExtensionAPI) {
 		changedSinceNudge = false;
 		wantedChange = false;
 		trips = 0;
+		stalls = 0;
 		brevityTrips = 0;
 		if (savedThinking) {
 			pi.setThinkingLevel(savedThinking);
@@ -615,7 +623,8 @@ export default function piMicro(pi: ExtensionAPI) {
 		if (ev.type !== "thinking_delta" || !ev.delta) return;
 		thinking += ev.delta;
 		let reason = "";
-		if (thinking.length > cfg.thinkBudget) reason = `thinking passed ${cfg.thinkBudget} chars`;
+		const budget = cfg.thinkBudget * 2 ** Math.min(stalls, 2);
+		if (thinking.length > budget) reason = `thinking passed ${budget} chars`;
 		else if (thinking.length >= nextLoopProbe) {
 			nextLoopProbe += LOOP_PROBE * 2;
 			const norm = thinking.toLowerCase().replace(/\s+/g, " ");
@@ -634,7 +643,9 @@ export default function piMicro(pi: ExtensionAPI) {
 	 */
 	function trip(ctx: ExtensionContext, reason: string, chars: number): void {
 		trips++;
+		stalls++;
 		const hard = ctx.hasUI || runner;
+		stoppedAt = hard && reason !== CODE_AS_TEXT ? thinking.slice(-THINK_TAIL).trim() : "";
 		log("watchdog", { reason, chars, mode: hard ? "abort" : "steer" });
 		if (!hard) {
 			quiet = true;
@@ -653,12 +664,17 @@ export default function piMicro(pi: ExtensionAPI) {
 			pi.setThinkingLevel(THINK_LEVELS[i - 1]);
 		}
 		const { task } = activePath(state);
+		const reached = aborted && stoppedAt ? `Your reasoning had got this far (a stopped reply is not kept, so here is its end):\n«…${stoppedAt}»\n` : "";
+		stoppedAt = "";
 		return (
-			`[pi-micro watchdog] Your ${aborted ? "previous reply was stopped" : "last reasoning ran too long"}: ${reason}. Do not restart the same deliberation.\n` +
+			`[pi-micro watchdog] Your ${aborted ? "previous reply was stopped" : "last reasoning ran too long"}: ${reason}.\n` +
+			reached +
 			`Goal: «${state.goal.slice(0, 300)}»${task ? `\nCurrent task: ${task.id} ${task.text}` : ""}\n` +
 			(reason === CODE_AS_TEXT
 				? "Text does not run and is lost. Put code in files with the write tool; write a big file in pieces (the first part with write, the rest with edit)."
-				: "Pick the single most likely next action and do it now (one tool call or a short answer). Keep any reasoning under 150 words.")
+				: reached
+					? "Do not start over: take the next action that reasoning points to now (one tool call). Keep any further reasoning short."
+					: "Do not restart the same deliberation. Pick the single most likely next action and do it now (one tool call or a short answer). Keep any reasoning under 150 words.")
 		);
 	}
 
@@ -704,6 +720,7 @@ export default function piMicro(pi: ExtensionAPI) {
 	});
 
 	pi.on("tool_result", async (event, ctx) => {
+		stalls = 0;
 		const text = textOf(event.content);
 		const input = event.input as Record<string, unknown>;
 		const before = phase();

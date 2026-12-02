@@ -54,7 +54,7 @@ export function hostExec(log: string[][] = []): Exec {
 
 export async function harness(
 	t: { after: (fn: () => void) => void },
-	opts: { contextWindow?: number; env?: Record<string, string>; ui?: boolean | object; runner?: boolean; factories?: ExtensionFactory[]; check?: CheckRunner; exec?: Exec } = {},
+	opts: { contextWindow?: number; env?: Record<string, string>; ui?: boolean | object; runner?: boolean; streamed?: boolean; factories?: ExtensionFactory[]; check?: CheckRunner; exec?: Exec } = {},
 ) {
 	const logDir = mkdtempSync(join(tmpdir(), "pim-log-"));
 	const saved = { ...process.env };
@@ -70,6 +70,8 @@ export async function harness(
 		provider,
 		models: [{ id: "small", reasoning: true, contextWindow: opts.contextWindow ?? 32000, maxTokens: 2048 }],
 		tokenSize: { min: 20, max: 40 },
+		// streamed: chunks arrive over time, so a stop lands mid-reply as with a real server (default: all at once).
+		...(opts.streamed ? { tokensPerSecond: 20_000 } : {}),
 	});
 	const cwd = mkdtempSync(join(tmpdir(), "pim-cwd-"));
 	const agentDir = mkdtempSync(join(tmpdir(), "pim-agent-"));

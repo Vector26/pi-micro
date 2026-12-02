@@ -226,6 +226,31 @@ for (const mode of ["ui", "runner", "bare"] as const) {
 	});
 }
 
+test("watchdog (headless runner): the stopped reasoning is handed back, and the budget grows until an action (seen live: 19 stops in a row on Redis)", async (t) => {
+	const { session, faux, events } = await harness(t, { streamed: true, env: { PI_MICRO_THINK_BUDGET: "600" } });
+	const answer = "So my own test is wrong: LPUSH l b a returns 2, not 3. Fix the test.";
+	const thought = (n: number) => fauxThinking("Checking the list code. ".repeat(n));
+	let resumed = "";
+	faux.setResponses([
+		fauxAssistantMessage([fauxThinking(`${"Checking the list code. ".repeat(20)}${answer} ${"Double-checking RPUSH. ".repeat(40)}`), fauxText("…")]),
+		((ctx: Context) => {
+			resumed = allSeen(ctx);
+			// 900 chars: over the first budget (600), under the doubled one (1200).
+			return fauxAssistantMessage([thought(38), fauxToolCall("read", { path: "README.md" })], { stopReason: "toolUse" });
+		}) as never,
+		// The read is an action, so the budget is back to 600 and the same 900 chars trip again.
+		fauxAssistantMessage([thought(38), fauxText("…")]),
+		say("Done."),
+	]);
+	await session.prompt("Explain the layout of this repository briefly please");
+	assert.equal(faux.getPendingResponseCount(), 0);
+	assert.match(resumed, /a stopped reply is not kept, so here is its end[\s\S]*LPUSH l b a returns 2, not 3[\s\S]*Do not start over/);
+	const trips = events().filter((e) => e.event === "watchdog").map((e) => e.reason);
+	assert.deepEqual(trips, ["thinking passed 600 chars", "thinking passed 600 chars"]);
+	const replies = session.state.messages.filter((m) => m.role === "assistant").map((m) => (m as { stopReason: string }).stopReason);
+	assert.deepEqual(replies, ["aborted", "toolUse", "aborted", "stop"], "the reply after a stop gets twice the budget; after an action, the base budget again");
+});
+
 test("watchdog (headless runner): code typed as text is cut short and sent to files (seen live: 34k chars per reply on Redis)", async (t) => {
 	const { session, faux, cwd, events } = await harness(t);
 	const code = "```python\n" + "def handler(cmd):\n    return cmd.upper()\n\n".repeat(150) + "```";
