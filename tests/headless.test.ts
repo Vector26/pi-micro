@@ -72,7 +72,7 @@ function fakeSession(opts: { lag?: number; onEnd?: (run: number, s: ReturnType<t
 }
 
 /** The runner subscribes with pi's EventBus shape: on(channel, handler) returns an unsubscribe function. */
-const busOf = (e: EventEmitter) => ({ on: (c: string, h: (d: unknown) => void) => (e.on(c, h), () => e.off(c, h)) });
+const busOf = (e: EventEmitter) => ({ on: (c: string, h: (d: unknown) => void) => (e.on(c, h), () => e.off(c, h)), emit: (c: string, d: unknown) => e.emit(c, d) });
 
 test("runner: a follow-up handed over at the run's end is sent, even when the handlers finish late", async () => {
 	const s = fakeSession({ lag: 30, onEnd: (n, s) => n === 1 && s.events.emit(FOLLOW_UP, "Not finished. BUILD") });

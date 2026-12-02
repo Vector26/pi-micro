@@ -199,9 +199,10 @@ test("understand first (UI): questions are capped at 3, the user corrects the br
 	assert.deepEqual(events().filter((e) => e.event === "brief").map((e) => e.confirmed), [false, true]);
 });
 
-for (const ui of [true, false]) {
-	test(`watchdog (${ui ? "UI: abort + resume" : "headless: steer in-run"}): runaway thinking is cut short`, async (t) => {
-		const { session, faux, events } = await harness(t, { ui, env: { PI_MICRO_THINK_BUDGET: "600" } });
+for (const mode of ["ui", "runner", "bare"] as const) {
+	const label = { ui: "UI: abort + resume", runner: "headless runner: abort + resume", bare: "bare pi -p: steer in-run" }[mode];
+	test(`watchdog (${label}): runaway thinking is cut short`, async (t) => {
+		const { session, faux, events } = await harness(t, { ui: mode === "ui", runner: mode !== "bare", env: { PI_MICRO_THINK_BUDGET: "600" } });
 		let resumed = "";
 		faux.setResponses([
 			fauxAssistantMessage([fauxThinking("Let me consider the options carefully. ".repeat(80)), fauxText("Maybe src/.")]),
@@ -211,18 +212,44 @@ for (const ui of [true, false]) {
 			}) as never,
 		]);
 		await session.prompt("Explain the layout of this repository briefly please");
-		if (ui) await until(() => faux.getPendingResponseCount() === 0);
-		// Headless must finish inside the prompt() call, or print mode would exit first.
+		if (mode === "ui") await until(() => faux.getPendingResponseCount() === 0);
+		// Headless must finish inside the prompt() call, or the process would exit first.
 		assert.equal(faux.getPendingResponseCount(), 0);
 		await session.agent.waitForIdle();
-		assert.match(resumed, ui ? /\[pi-micro watchdog\] Your previous reply was stopped: thinking passed 600 chars/ : /\[pi-micro watchdog\] Your last reasoning ran too long/);
+		const hard = mode !== "bare";
+		assert.match(resumed, hard ? /\[pi-micro watchdog\] Your previous reply was stopped: thinking passed 600 chars/ : /\[pi-micro watchdog\] Your last reasoning ran too long/);
 		assert.equal(session.thinkingLevel, "low", "thinking stepped down one level for the retry");
 		const w = events().find((e) => e.event === "watchdog");
-		assert.equal(w?.mode, ui ? "abort" : "steer");
+		assert.equal(w?.mode, hard ? "abort" : "steer");
 		const last = session.state.messages.at(-1) as { role: string; content: Array<{ text?: string }> };
 		assert.match(last.content.map((c) => c.text ?? "").join(""), /Short answer/);
 	});
 }
+
+test("watchdog (headless runner): code typed as text is cut short and sent to files (seen live: 34k chars per reply on Redis)", async (t) => {
+	const { session, faux, cwd, events } = await harness(t);
+	const code = "```python\n" + "def handler(cmd):\n    return cmd.upper()\n\n".repeat(150) + "```";
+	let resumed = "";
+	faux.setResponses([
+		call("brief", BRIEF),
+		call("agenda", { op: "plan", items: ["write the tool"] }),
+		say(`Here is the server:\n${code}`),
+		((ctx: Context) => {
+			resumed = allSeen(ctx);
+			return call("write", { path: "tests/test_tool.py", content: "def test_x():\n    assert True\n" });
+		}) as never,
+		call("agenda", { op: "block", note: "stopping the test here" }),
+		say("Stopped."),
+	]);
+	await session.prompt("Create tool.py that prints the number one, with a test");
+	assert.equal(faux.getPendingResponseCount(), 0);
+	const w = events().find((e) => e.event === "watchdog");
+	assert.equal(w?.reason, "the reply was writing code as text");
+	assert.equal(w?.mode, "abort");
+	assert.ok((w?.chars as number) < 6000, `cut early, not at the output limit (${w?.chars} chars)`);
+	assert.match(resumed, /the reply was writing code as text[\s\S]*Text does not run and is lost\. Put code in files with the write tool/);
+	assert.ok(existsSync(join(cwd, "tests/test_tool.py")));
+});
 
 test("compaction: milestone boundary cut mid-run, then agenda-structured persisted summary", async (t) => {
 	const { session, faux, cwd, events } = await harness(t, { contextWindow: 3000 });

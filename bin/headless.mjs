@@ -13,6 +13,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** Channel on which pi-micro hands over a stop follow-up (same string as in extensions/pi-micro.ts). */
 export const FOLLOW_UP = "pi-micro:follow-up";
+/** Said once before the first prompt, so pi-micro may abort a runaway reply (same string in pi-micro.ts). */
+export const RUNNER = "pi-micro:runner";
 
 /**
  * Prompt `text`, then deliver every follow-up until there is none. Resolves with the last assistant message.
@@ -44,6 +46,7 @@ export async function drive(session, events, text, prompt = (t) => session.promp
 			while (settled < ran) await new Promise((r) => (wake = r));
 		} while (session.isRetrying);
 	};
+	events.emit(RUNNER, true);
 	try {
 		await prompt(text);
 		for (;;) {

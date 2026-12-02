@@ -54,7 +54,7 @@ export function hostExec(log: string[][] = []): Exec {
 
 export async function harness(
 	t: { after: (fn: () => void) => void },
-	opts: { contextWindow?: number; env?: Record<string, string>; ui?: boolean | object; factories?: ExtensionFactory[]; check?: CheckRunner; exec?: Exec } = {},
+	opts: { contextWindow?: number; env?: Record<string, string>; ui?: boolean | object; runner?: boolean; factories?: ExtensionFactory[]; check?: CheckRunner; exec?: Exec } = {},
 ) {
 	const logDir = mkdtempSync(join(tmpdir(), "pim-log-"));
 	const saved = { ...process.env };
@@ -108,8 +108,8 @@ export async function harness(
 	const restoreExec = useSandboxExec(opts.exec ?? hostExec(execs));
 	const errors: string[] = [];
 	const ui = opts.ui === true ? fakeUI() : opts.ui;
-	// Headless sessions run through the same runner as `pi-micro -p`, never pi's bare print-mode loop.
-	if (!ui) {
+	// Headless sessions run through the same runner as `pi-micro -p` (runner: false = pi's bare print-mode loop).
+	if (!ui && opts.runner !== false) {
 		const prompt = session.prompt.bind(session);
 		session.prompt = (async (text: string, o?: unknown) => (o === undefined ? void (await drive(session, bus, text, prompt)) : prompt(text, o as never))) as never;
 	}

@@ -93,6 +93,11 @@ const TEST_BLOCKS = 3;
 const MAX_NUDGES = 2;
 /** Where a headless stop follow-up goes; bin/headless.mjs listens (same string there). */
 export const FOLLOW_UP = "pi-micro:follow-up";
+/** bin/headless.mjs says it drives this session: an aborted reply no longer ends a headless run. */
+export const RUNNER = "pi-micro:runner";
+/** Text chars before any tool call that mean the reply is writing code as text (seen live: 34k chars, cut at the output limit). */
+const TEXT_CAP = 4000;
+const CODE_AS_TEXT = "the reply was writing code as text";
 
 /** The request payload with a thinking cap, or undefined to leave it as it is. */
 export function withThinkingCap(model: unknown, payload: unknown): Record<string, unknown> | undefined {
@@ -152,6 +157,12 @@ export default function piMicro(pi: ExtensionAPI) {
 
 	// thinking watchdog
 	let thinking = "";
+	let textChars = 0; // text in this reply before any tool call
+	let toolStarted = false;
+	let runner = false; // bin/headless.mjs drives this session
+	pi.events.on(RUNNER, () => {
+		runner = true;
+	});
 	let nextLoopProbe = LOOP_PROBE * 4;
 	let tripped = ""; // hard: aborted, resume after agent_end
 	let quiet = false; // watchdog already fired for this message
@@ -565,11 +576,20 @@ export default function piMicro(pi: ExtensionAPI) {
 		replyTripped = false;
 		quiet = false;
 		thinking = "";
+		textChars = 0;
+		toolStarted = false;
 		nextLoopProbe = LOOP_PROBE * 4;
 	});
 
 	pi.on("message_update", async (event, ctx) => {
 		const ev = event.assistantMessageEvent as { type: string; delta?: string };
+		if (ev.type === "toolcall_start") toolStarted = true;
+		if (ev.type === "text_delta" && ev.delta) textChars += ev.delta.length;
+		// Code typed as text never runs and is lost, and it runs on to the output limit (minutes each).
+		if (ev.type === "text_delta" && on("watchdog") && !toolStarted && textChars > TEXT_CAP && !tripped && !quiet) {
+			trip(ctx, CODE_AS_TEXT, textChars);
+			return;
+		}
 		if (ev.type === "text_delta" && ev.delta && on("gates") && !replyTripped) {
 			reply += ev.delta;
 			if (proseWords(reply) > REPLY_WORDS) {
@@ -598,24 +618,28 @@ export default function piMicro(pi: ExtensionAPI) {
 			const probe = norm.slice(-LOOP_PROBE);
 			if (norm.slice(0, -LOOP_PROBE).includes(probe)) reason = "thinking is repeating itself";
 		}
-		// UI: at most 2 aborts per request. Headless never aborts, and a capped steer would let the
-		// next runaway reply end the run (a reply cut at the output limit with no tool call stops -p).
-		const hard = ctx.hasUI;
-		if (!reason || (hard && trips >= 2)) return;
+		// UI: at most 2 aborts per request (a user is waiting and can step in).
+		if (!reason || (ctx.hasUI && trips >= 2)) return;
+		trip(ctx, reason, thinking.length);
+	});
+
+	/**
+	 * Cut a runaway reply short. With a UI or pi-micro's runner the reply is aborted and resumed after the run
+	 * (agent_end). Bare print mode exits on an aborted turn, so there the steer is queued mid-stream instead:
+	 * the loop delivers it after this turn even when the message has no tool calls.
+	 */
+	function trip(ctx: ExtensionContext, reason: string, chars: number): void {
 		trips++;
-		// Print mode exits on an aborted turn, so headless runs never abort: they steer
-		// as soon as the message ends, inside the same run.
-		log("watchdog", { reason, chars: thinking.length, mode: hard ? "abort" : "steer" });
+		const hard = ctx.hasUI || runner;
+		log("watchdog", { reason, chars, mode: hard ? "abort" : "steer" });
 		if (!hard) {
-			// Queued mid-stream as a steer: the loop delivers it after this turn even when the
-			// message has no tool calls, so the run continues instead of ending.
 			quiet = true;
 			pi.sendMessage({ customType: "pi-micro-watchdog", content: watchdogSteer(reason, false), display: true }, { deliverAs: "steer" });
 			return;
 		}
 		tripped = reason;
 		ctx.abort();
-	});
+	}
 
 	function watchdogSteer(reason: string, aborted: boolean): string {
 		const level = pi.getThinkingLevel();
@@ -628,7 +652,9 @@ export default function piMicro(pi: ExtensionAPI) {
 		return (
 			`[pi-micro watchdog] Your ${aborted ? "previous reply was stopped" : "last reasoning ran too long"}: ${reason}. Do not restart the same deliberation.\n` +
 			`Goal: «${state.goal.slice(0, 300)}»${task ? `\nCurrent task: ${task.id} ${task.text}` : ""}\n` +
-			"Pick the single most likely next action and do it now (one tool call or a short answer). Keep any reasoning under 150 words."
+			(reason === CODE_AS_TEXT
+				? "Text does not run and is lost. Put code in files with the write tool; write a big file in pieces (the first part with write, the rest with edit)."
+				: "Pick the single most likely next action and do it now (one tool call or a short answer). Keep any reasoning under 150 words.")
 		);
 	}
 
@@ -777,7 +803,8 @@ export default function piMicro(pi: ExtensionAPI) {
 		if (tripped) {
 			const content = watchdogSteer(tripped, true);
 			tripped = "";
-			sendWhenIdle(ctx, "pi-micro-watchdog", content);
+			if (ctx.hasUI) sendWhenIdle(ctx, "pi-micro-watchdog", content);
+			else pi.events.emit(FOLLOW_UP, content); // the runner resumes the run with it
 			return;
 		}
 		if (!pendingGate) return;
