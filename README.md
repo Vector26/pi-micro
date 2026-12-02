@@ -193,12 +193,16 @@ sequenceDiagram
   all. A test file is one by convention (`tests/`, `test_*.py`, `*_test.go`, `*.test.ts`) or the file the brief's
   check names. After 3 refusals in one step a code change goes through (logged), so a weak tool-caller never gets stuck.
 - **Stuck in BUILD**: after 3 changes in a row that leave the check failing, the line adds: stop editing, read the
-  failure, name its cause in one line, then change one thing. Exit code 126/127 (the check command itself is
+  failure, name its cause in one line, then change one thing; if the failure does not show its cause (an empty
+  reply, a dropped connection), call the failing code directly and print the full error; a test can be wrong too,
+  judged by the goal's words. Exit code 126/127 (the check command itself is
   missing) says to fix the brief's check.
 - **Stopping early**: a headless run that stops in PLAN, TEST or BUILD is sent back with its phase line. A model that
   changed files since the last follow-up is working, so only stops in a row without a change count: the second ends
   the run. With a UI, a stop with a question is legitimate; a status report without one is sent back once.
-  A tool call written as text (`brief(summary=…)` in a code block) is named and sent back. A request that never
+  A tool call written as text (`brief(summary=…)` in a code block), or left in the model's own markup in the reply
+  or the reasoning (Gemma's `<|tool_call>call:bash{…}`), is quoted and sent back: that is an attempt, not a stop,
+  so it has its own cap (3 in a row) and leaves the stop cap alone. A request that never
   tried to change a file is a question, and its answer stands.
 - **Short replies**: prose is capped at 100 words (code blocks do not count).
 - **Thinking cap**: local reasoning models get `thinking_budget_tokens: 4096` per request.
@@ -214,7 +218,7 @@ sequenceDiagram
 |---|---|---|
 | 📌 **anchor** | ends every LLM call with the goal, the step and the one thing to do; never stored, never piles up | `context` hook |
 | 🧭 **flow** | the phases above, moved by measured facts | `lib/flow.ts` |
-| ⏱️ **watchdog** | thinking over budget or repeating itself: the reply is stopped and resumed with the end of its reasoning ("act on it"); each stop with no action in between doubles the next budget (up to 4x); one thinking level down where the provider takes levels. Over 4000 chars of text before any tool call is code typed as text: stopped, "write files". A reply cut off at the output limit gets a note to write big files in pieces | `message_update` |
+| ⏱️ **watchdog** | thinking over budget or repeating itself (a passage on its third pass), or 200 blank characters in a row: the reply is stopped and resumed with the end of its reasoning ("act on it"; a loop is not handed back); each stop with no action in between doubles the next budget (up to 4x); one thinking level down where the provider takes levels. Over 4000 chars of text before any tool call is code typed as text: stopped, "write files". A reply cut off at the output limit gets a note to write big files in pieces | `message_update` |
 | 📋 **agenda** | the goal verbatim, later instructions, the plan with one NOW item; survives compaction and resume | `lib/agenda.ts` |
 | ✂️ **aging** | tool output older than the newest 4 is clipped, in steps of 4 so the KV cache stays warm | `lib/compact.ts` |
 | 🗜️ **compact** | mid-run virtual cut at 40-70% fill, replaced by an agenda checkpoint (pi itself only compacts at the end of a run) | `lib/compact.ts` |
