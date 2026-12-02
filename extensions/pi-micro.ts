@@ -52,7 +52,7 @@ import {
 } from "./lib/compact.ts";
 import { type Layer, loadConfig } from "./lib/config.ts";
 import { briefProblem, CONFIRM, proseWords, REPLY_WORDS, renderBrief, writesFiles, type Brief } from "./lib/brief.ts";
-import { type CheckResult, type CheckRunner, sandboxRunner } from "./lib/check.ts";
+import { type CheckResult, type CheckRunner, checkTimeout, sandboxRunner } from "./lib/check.ts";
 import { checkpoint, type Exec, listCheckpoints } from "./lib/checkpoint.ts";
 import { addLessons, type Knowledge, knowledgePath, knowledgePrompt, lessonsIn, readKnowledge, writeKnowledge } from "./lib/knowledge.ts";
 import { runInSandbox } from "./lib/sandbox.ts";
@@ -199,13 +199,17 @@ export default function piMicro(pi: ExtensionAPI) {
 	}
 
 	/** Run the brief's check in the sandbox and remember the result (the only proof that counts). Runs one at a time. */
+	/** The longest finished run of the current check command: what a hung run is measured against. */
+	let slowest = { command: "", ms: 0 };
 	function runCheck(cwd: string, why: string): Promise<CheckResult | undefined> {
 		const run = checking.then(async () => {
 			const command = state.brief?.check;
 			if (!command) return undefined;
 			gates.dirty = false;
+			if (command !== slowest.command) slowest = { command, ms: 0 };
 			try {
-				lastCheck = await checkRunner(command, cwd);
+				lastCheck = await checkRunner(command, cwd, checkTimeout(slowest.ms));
+				if (lastCheck.code !== null) slowest.ms = Math.max(slowest.ms, lastCheck.ms);
 			} catch (e) {
 				lastCheck = { ok: false, code: null, tail: `the harness could not run the check: ${(e as Error).message}`, ms: 0 };
 			}

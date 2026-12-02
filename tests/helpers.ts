@@ -99,9 +99,9 @@ export async function harness(
 	});
 	// The harness's check runs a stub here (passing unless a test says otherwise), never Docker.
 	const checks: string[] = [];
-	const restoreCheck = useCheckRunner(async (command, dir) => {
+	const restoreCheck = useCheckRunner(async (command, dir, timeoutMs) => {
 		checks.push(command);
-		return opts.check ? opts.check(command, dir) : summarize(0, "ok", 1);
+		return opts.check ? opts.check(command, dir, timeoutMs) : summarize(0, "ok", 1);
 	});
 	// The harness's own commands (git checkpoints, the YAGNI audit) run on the host in the temp folder, never Docker.
 	const execs: string[][] = [];

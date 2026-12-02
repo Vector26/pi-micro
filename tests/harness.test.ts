@@ -344,3 +344,23 @@ test("headless stops: the follow-up cap counts stops in a row without a file cha
 	const sent = events().filter((e) => e.event === "gate_followup").length;
 	assert.equal(sent, 4, "three after changes, then two in a row without one: the second of those ends the run");
 });
+
+test("a hung check is cut at 5x the slowest finished run (seen live: 120 s per change, 11 minutes on Redis)", async (t) => {
+	const limits: Array<number | undefined> = [];
+	const check: CheckRunner = async (_c, _d, timeoutMs) => {
+		limits.push(timeoutMs);
+		return limits.length === 1 ? summarize(1, "1 failed", 8_000) : summarize(null, "", timeoutMs ?? 0, timeoutMs);
+	};
+	const { session, faux } = await harness(t, { check });
+	const { views, step } = recorder();
+	faux.setResponses([
+		call("brief", BRIEF),
+		call("agenda", { op: "plan", items: ["write the tool"] }),
+		step(() => call("write", { path: "tests/test_tool.py", content: "def test_x(): ...\n" })),
+		step(() => call("agenda", { op: "block", note: "stopping the test here" })),
+		say("Stopped."),
+	]);
+	await session.prompt("Create tool.py that prints the number one, with a test");
+	assert.deepEqual(limits, [120_000, 40_000], "no history yet, then 5x the 8 s run");
+	assert.match(views[1], /no result after 40 s, so something waits forever/);
+});

@@ -14,25 +14,36 @@ export interface CheckResult {
 	ms: number;
 }
 
-export type CheckRunner = (command: string, cwd: string) => Promise<CheckResult>;
+export type CheckRunner = (command: string, cwd: string, timeoutMs?: number) => Promise<CheckResult>;
 
 const TAIL_LINES = 15;
 const TAIL_CHARS = 1500;
-const TIMEOUT_MS = 120_000;
+export const MAX_CHECK_MS = 120_000;
+const MIN_CHECK_MS = 30_000;
 
-export function summarize(code: number | null, output: string, ms: number): CheckResult {
+/**
+ * How long the next check may run. A check that runs 5x longer than any finished one is hung, not slow
+ * (seen live: a test blocked on a server that never answered cost 120 s per change, 11 minutes in one run).
+ */
+export function checkTimeout(slowestMs: number): number {
+	return slowestMs > 0 ? Math.min(MAX_CHECK_MS, Math.max(MIN_CHECK_MS, slowestMs * 5)) : MAX_CHECK_MS;
+}
+
+export function summarize(code: number | null, output: string, ms: number, timeoutMs = MAX_CHECK_MS): CheckResult {
 	const lines = output.split("\n").filter((l) => l.trim());
 	let tail = lines.slice(-TAIL_LINES).join("\n");
 	if (tail.length > TAIL_CHARS) tail = `…${tail.slice(-TAIL_CHARS)}`;
-	if (code === null) tail = `${tail}\n(stopped: still running after ${TIMEOUT_MS / 1000} s)`.trim();
+	if (code === null) {
+		tail = `${tail}\n(stopped: no result after ${Math.round(timeoutMs / 1000)} s, so something waits forever: a server that never answers, a blocking read without a timeout, an endless loop. Give every socket and blocking wait in the tests a timeout; with pytest, \`-o faulthandler_timeout=10\` prints where each thread is stuck.)`.trim();
+	}
 	return { ok: code === 0, code, tail: tail || "(no output)", ms };
 }
 
 /** Runs in the same sandbox as the model's own commands: no network, only the workspace writable. */
-export const sandboxRunner: CheckRunner = async (command, cwd) => {
+export const sandboxRunner: CheckRunner = async (command, cwd, timeoutMs = MAX_CHECK_MS) => {
 	const t0 = Date.now();
-	const r = await runInSandbox({ workspace: cwd, readOnly: [] }, ["bash", "-c", `${command} 2>&1`], { timeoutMs: TIMEOUT_MS });
-	return summarize(r.code, `${r.stdout.toString("utf8")}${r.stderr}`, Date.now() - t0);
+	const r = await runInSandbox({ workspace: cwd, readOnly: [] }, ["bash", "-c", `${command} 2>&1`], { timeoutMs });
+	return summarize(r.code, `${r.stdout.toString("utf8")}${r.stderr}`, Date.now() - t0, timeoutMs);
 };
 
 /** One line for the pin. */

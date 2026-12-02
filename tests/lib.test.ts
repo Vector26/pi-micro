@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { activePath, AgendaError, applyOp, MAX_PLAN_ITEMS, emptyState, openItems, renderAgenda, restoreState, setGoal } from "../extensions/lib/agenda.ts";
 import { agedCount, ageToolResults, appendToTail, applyCut, baseTokens, boundaryAt, buildSummary, contextTokens, cutForBudget, cutValid, makeCut, measureRoom } from "../extensions/lib/compact.ts";
 import { loadConfig } from "../extensions/lib/config.ts";
-import { checkLine, summarize } from "../extensions/lib/check.ts";
+import { checkLine, checkTimeout, MAX_CHECK_MS, summarize } from "../extensions/lib/check.ts";
 import { filterTools, hasTestFiles, isTestPath, phaseLine, phaseOf, textToolCall, writeTargets } from "../extensions/lib/flow.ts";
 import { GateTracker } from "../extensions/lib/gates.ts";
 
@@ -226,7 +226,8 @@ test("check: the harness result is summarised for the model; done defaults to th
 	assert.equal(r.ok, false);
 	assert.match(r.tail, /1 failed, 2 passed$/);
 	assert.ok(r.tail.split("\n").length <= 15);
-	assert.match(summarize(null, "", 0).tail, /still running after 120 s/);
+	assert.match(summarize(null, "", 0).tail, /no result after 120 s, so something waits forever[\s\S]*faulthandler_timeout/);
+	assert.match(summarize(null, "", 0, 35_000).tail, /no result after 35 s/);
 	assert.equal(checkLine("pytest -q", undefined), "CHECK `pytest -q`: not run yet");
 	assert.equal(checkLine("pytest -q", summarize(0, "3 passed", 1)), "CHECK `pytest -q`: passing");
 	assert.match(checkLine("pytest -q", r), /FAILING \(exit 1\) — 1 failed, 2 passed/);
@@ -314,4 +315,11 @@ test("flow: a tool call written as text is recognised; prose is not", () => {
 	assert.equal(textToolCall("<tool_call>write"), "write");
 	assert.equal(textToolCall("I will read (carefully) the file and then edit it."), null);
 	assert.equal(textToolCall("Run `python3 -m pytest -q` to check."), null);
+});
+
+test("check timeout: 5x the slowest finished run, between 30 s and 120 s; no history = 120 s", () => {
+	assert.equal(checkTimeout(0), MAX_CHECK_MS);
+	assert.equal(checkTimeout(900), 30_000, "a 1 s suite gets 30 s, not 4.5 s");
+	assert.equal(checkTimeout(6_900), 34_500, "seen live: suites of 5-7 s, hangs of 120 s");
+	assert.equal(checkTimeout(60_000), MAX_CHECK_MS);
 });
