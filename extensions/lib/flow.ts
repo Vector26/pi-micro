@@ -104,6 +104,20 @@ export function reviewList(s: MicroState): string {
 const TOOL_NAMES = "brief|agenda|write|edit|read|bash|propose_action";
 const TEXT_CALL = new RegExp(`\\b(${TOOL_NAMES})\\s*\\(\\s*\\w+\\s*=|"name"\\s*:\\s*"(${TOOL_NAMES})"|<tool_call>\\s*\\{?\\s*"?(${TOOL_NAMES})?`);
 
+/**
+ * Gemma 4's own tool-call markup left in the reply or the reasoning (`<|tool_call>call:bash{command:<|"|>ls<|"|>}<tool_call|>`):
+ * the server takes tool calls only from the reply proper, so it never ran (seen live: in the reasoning, then a stop).
+ */
+const NATIVE_CALL = /<\|tool_call>\s*call:(\w+)(\{[\s\S]*?\})?\s*(?:<tool_call\|>|$)/;
+
+/** A tool call in the model's own markup: its name and a readable copy, or null. */
+export function nativeToolCall(s: string): { name: string; call: string } | null {
+	const m = NATIVE_CALL.exec(s);
+	if (!m) return null;
+	const args = (m[2] ?? "").replaceAll('<|"|>', '"');
+	return { name: m[1], call: `${m[1]} ${args.length > 300 ? `${args.slice(0, 300)}…` : args}`.trim() };
+}
+
 /** A tool call the model wrote as text (it never runs): the tool's name, or null. */
 export function textToolCall(reply: string): string | null {
 	const m = TEXT_CALL.exec(reply);

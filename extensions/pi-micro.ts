@@ -57,7 +57,7 @@ import { checkpoint, type Exec, listCheckpoints } from "./lib/checkpoint.ts";
 import { addLessons, type Knowledge, knowledgePath, knowledgePrompt, lessonsIn, readKnowledge, writeKnowledge } from "./lib/knowledge.ts";
 import { runInSandbox } from "./lib/sandbox.ts";
 import { audit, auditBlock, readManifests } from "./lib/yagni.ts";
-import { type FlowFacts, filterTools, hasTestFiles, isCodePath, isTestPath, type Phase, phaseLine, phaseOf, reviewList, textToolCall, writeTargets } from "./lib/flow.ts";
+import { type FlowFacts, filterTools, hasTestFiles, isCodePath, isTestPath, nativeToolCall, type Phase, phaseLine, phaseOf, reviewList, textToolCall, writeTargets } from "./lib/flow.ts";
 import { GateTracker } from "./lib/gates.ts";
 
 const STATE_ENTRY = "pi-micro-state";
@@ -91,6 +91,8 @@ export function useCheckRunner(r: CheckRunner): () => void {
 const TEST_BLOCKS = 3;
 /** Follow-ups per request when a headless run stops before the work is done. */
 const MAX_NUDGES = 2;
+/** Follow-ups for a call that did not run (written as text or markup), in a row without a real call. Not stops: separate cap. */
+const MAX_UNRUN = 3;
 /** Where a headless stop follow-up goes; bin/headless.mjs listens (same string there). */
 export const FOLLOW_UP = "pi-micro:follow-up";
 /** bin/headless.mjs says it drives this session: an aborted reply no longer ends a headless run. */
@@ -115,6 +117,14 @@ export function withThinkingCap(model: unknown, payload: unknown): Record<string
 }
 
 type Msg = { role: string; content?: unknown; timestamp?: number; toolCallId?: string; stopReason?: string };
+
+function thinkingOf(content: unknown): string {
+	if (!Array.isArray(content)) return "";
+	return content
+		.filter((c: { type?: string }) => c?.type === "thinking")
+		.map((c: { thinking?: string }) => c.thinking ?? "")
+		.join("\n");
+}
 
 function textOf(content: unknown): string {
 	if (typeof content === "string") return content;
@@ -144,6 +154,7 @@ export default function piMicro(pi: ExtensionAPI) {
 	let redStreak = 0;
 	let nudges = 0;
 	let changedSinceNudge = false; // the cap counts stops in a row without a file change
+	let unrunNudges = 0; // follow-ups for calls that did not run, since the last real one
 	/** This request tried to change files before the brief: it is a build request, not a question. */
 	let wantedChange = false;
 	let checking: Promise<unknown> = Promise.resolve();
@@ -320,6 +331,7 @@ export default function piMicro(pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event) => {
 		nudges = 0;
 		changedSinceNudge = false;
+		unrunNudges = 0;
 		wantedChange = false;
 		trips = 0;
 		stalls = 0;
@@ -736,6 +748,7 @@ export default function piMicro(pi: ExtensionAPI) {
 
 	pi.on("tool_result", async (event, ctx) => {
 		stalls = 0;
+		unrunNudges = 0;
 		const text = textOf(event.content);
 		const input = event.input as Record<string, unknown>;
 		const before = phase();
@@ -789,9 +802,13 @@ export default function piMicro(pi: ExtensionAPI) {
 		if (now === "review") reviewed = true;
 		const reply = textOf(msg.content);
 		const questions = (reply.match(/\?/g) ?? []).length;
-		const asText = textToolCall(reply);
+		const native = nativeToolCall(reply) ?? nativeToolCall(thinkingOf(msg.content));
+		const asText = native ? null : textToolCall(reply);
 		let nudge = "";
-		if (asText) {
+		if (native) {
+			const where = nativeToolCall(reply) ? "reply" : "reasoning";
+			nudge = `[pi-micro] Your ${native.name} call is inside your ${where} as markup, so it did not run: ${native.call}\nMake it now as a real ${native.name} tool call.`;
+		} else if (asText) {
 			// Small models often print the call instead of making it: nothing ran.
 			nudge = `[pi-micro] Your reply contains a ${asText} call written as text. Text does not run: make the ${asText} tool call itself.`;
 		} else if (now === "done" || now === "review") {
@@ -807,9 +824,16 @@ export default function piMicro(pi: ExtensionAPI) {
 		}
 		// A model that changed files since the last follow-up is working, not stuck: the cap starts again.
 		if (changedSinceNudge) nudges = 0;
-		if (!nudge || nudges >= (ctx.hasUI ? 1 : MAX_NUDGES)) return;
-		nudges++;
-		changedSinceNudge = false;
+		if (!nudge) return;
+		// A call that did not run is an attempt, not a stop: it has its own cap and leaves the stop cap alone.
+		if (native || asText) {
+			if (unrunNudges >= MAX_UNRUN) return;
+			unrunNudges++;
+		} else {
+			if (nudges >= (ctx.hasUI ? 1 : MAX_NUDGES)) return;
+			nudges++;
+			changedSinceNudge = false;
+		}
 		log("gate_followup", { phase: now, nudge: nudge.slice(0, 160) });
 		pendingGate = nudge;
 		// Headless: pi does not wait for this handler, so a follow-up queued here could miss the stopping run.

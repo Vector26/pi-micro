@@ -396,6 +396,31 @@ test("headless stops: the follow-up cap counts stops in a row without a file cha
 	assert.equal(sent, 4, "three after changes, then two in a row without one: the second of those ends the run");
 });
 
+test("headless: a tool call left in the reasoning as Gemma markup is sent back, and does not use up the stop cap (seen live on Redis)", async (t) => {
+	const check: CheckRunner = async () => summarize(1, "FAILED tests/test_tool.py::test_prints_one\n1 failed", 1);
+	const { session, faux, events } = await harness(t, { check });
+	const markup = '<|tool_call>call:bash{command:<|"|>grep -n print tool.py<|"|>}<tool_call|>';
+	let resumed = "";
+	faux.setResponses([
+		call("brief", BRIEF),
+		call("agenda", { op: "plan", items: ["write the tool"] }),
+		call("write", { path: "tests/test_tool.py", content: "def test_prints_one(): assert False\n" }),
+		say("Pausing."),
+		fauxAssistantMessage([fauxThinking(`I will look at the print call.${markup}`)]),
+		((ctx: Context) => {
+			resumed = allSeen(ctx);
+			return say("Still pausing.");
+		}) as never,
+		call("bash", { command: "grep -n print tool.py || true" }),
+		say("Done waiting."),
+	]);
+	await session.prompt("Create tool.py that prints the number one, with a test");
+	assert.equal(faux.getPendingResponseCount(), 0, "the markup reply did not use up the stop cap: the run went on to the end");
+	assert.match(resumed, /Your bash call is inside your reasoning as markup, so it did not run: bash \{command:"grep -n print tool\.py"\}\nMake it now as a real bash tool call\./);
+	// After "Pausing.", for the markup, after "Still pausing."; "Done waiting." then meets the full stop cap.
+	assert.equal(events().filter((e) => e.event === "gate_followup").length, 3);
+});
+
 test("a hung check is cut at 5x the slowest finished run (seen live: 120 s per change, 11 minutes on Redis)", async (t) => {
 	const limits: Array<number | undefined> = [];
 	const check: CheckRunner = async (_c, _d, timeoutMs) => {

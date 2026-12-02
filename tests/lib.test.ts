@@ -7,7 +7,7 @@ import { activePath, AgendaError, applyOp, MAX_PLAN_ITEMS, emptyState, openItems
 import { agedCount, ageToolResults, appendToTail, applyCut, baseTokens, boundaryAt, buildSummary, contextTokens, cutForBudget, cutValid, makeCut, measureRoom } from "../extensions/lib/compact.ts";
 import { loadConfig } from "../extensions/lib/config.ts";
 import { checkLine, checkTimeout, MAX_CHECK_MS, summarize } from "../extensions/lib/check.ts";
-import { filterTools, hasTestFiles, isTestPath, phaseLine, phaseOf, textToolCall, writeTargets } from "../extensions/lib/flow.ts";
+import { filterTools, hasTestFiles, isTestPath, nativeToolCall, phaseLine, phaseOf, textToolCall, writeTargets } from "../extensions/lib/flow.ts";
 import { GateTracker } from "../extensions/lib/gates.ts";
 
 function planned() {
@@ -317,6 +317,11 @@ test("flow: a tool call written as text is recognised; prose is not", () => {
 	assert.equal(textToolCall("<tool_call>write"), "write");
 	assert.equal(textToolCall("I will read (carefully) the file and then edit it."), null);
 	assert.equal(textToolCall("Run `python3 -m pytest -q` to check."), null);
+	// Gemma 4's own markup, seen live inside the reasoning of a reply that then stopped.
+	const live = 'Actually, I\'ll use `grep`.<|tool_call>call:bash{command:<|"|>grep -n "_cmd_hexexists" miniredis/server.py<|"|>}<tool_call|>';
+	assert.deepEqual(nativeToolCall(live), { name: "bash", call: 'bash {command:"grep -n "_cmd_hexexists" miniredis/server.py"}' });
+	assert.deepEqual(nativeToolCall("<|tool_call>call:read{path:<|\"|>a.py<|\"|>}"), { name: "read", call: 'read {path:"a.py"}' }, "cut off before its end marker");
+	assert.equal(nativeToolCall("I will call bash with grep next."), null);
 });
 
 test("check timeout: 5x the slowest finished run, between 30 s and 120 s; no history = 120 s", () => {
