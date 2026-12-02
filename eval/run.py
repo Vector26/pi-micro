@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-pi-micro quality assessment: 2 easy, 2 medium, 1 hard project, graded by hidden tests.
+pi-micro quality assessment: 2 easy, 2 medium, 1 hard project, graded by hidden tests; plus opt-in
+expert projects (x1-redis) that run only when named with --projects.
 
   eval/run.py --self-check                     reference solutions score 100%, seeds score low (no model)
   eval/run.py                                  live run: every project, variants micro and plain
@@ -30,7 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PROJECTS = ROOT / "eval" / "projects"
 SANDBOX = ROOT / "bin" / "pi-micro-sandbox"
-LEVEL_ORDER = {"easy": 0, "medium": 1, "hard": 2}
+LEVEL_ORDER = {"easy": 0, "medium": 1, "hard": 2, "expert": 3}
 GRADE_TIMEOUT_S = 300
 
 
@@ -39,7 +40,8 @@ def load_projects(only):
     for pj in sorted(PROJECTS.glob("*/project.json")):
         p = json.loads(pj.read_text())
         p["dir"] = pj.parent
-        if not only or p["id"] in only:
+        # Opt-in projects (an hour each) run only when named.
+        if (not only and not p.get("opt_in")) or p["id"] in only:
             projects.append(p)
     return sorted(projects, key=lambda p: (LEVEL_ORDER[p["level"]], p["id"]))
 
@@ -209,7 +211,7 @@ def weighted(results, variant):
 
 def scorecard(results, variants, model, stamp):
     total = ", ".join(f"{v} {weighted(results, v):.0%}" for v in variants)
-    lines = [f"# pi-micro eval {stamp}", "", f"pi-micro eval {stamp} ({model}): weighted score {total}", "", "Graded by hidden tests in the sandbox. Weights: easy 1, medium 2, hard 3.", ""]
+    lines = [f"# pi-micro eval {stamp}", "", f"pi-micro eval {stamp} ({model}): weighted score {total}", "", "Graded by hidden tests in the sandbox. Weights: easy 1, medium 2, hard 3, expert 4.", ""]
     lines.append("| project | level | " + " | ".join(f"{v} score | {v} time | {v} turns | {v} tokens in/out" for v in variants) + " |")
     lines.append("|---|---|" + "---|---|---|---|" * len(variants))
     for pid, rep in dict.fromkeys((r["project"], r.get("rep", 0)) for r in results):
@@ -235,7 +237,7 @@ def scorecard(results, variants, model, stamp):
                 sc = [r["score"] for r in rs]
                 cells.append(f"{sum(sc) / len(sc):.0%} ({min(sc):.0%}-{max(sc):.0%}), {sum(r['seconds'] for r in rs) / len(rs):.0f}s" if rs else "-")
             lines.append(f"| {pid} | " + " | ".join(cells) + " |")
-    lines += ["", "Weighted score (easy 1, medium 2, hard 3): " + ", ".join(f"**{v} {weighted(results, v):.0%}**" for v in variants), ""]
+    lines += ["", "Weighted score (easy 1, medium 2, hard 3, expert 4): " + ", ".join(f"**{v} {weighted(results, v):.0%}**" for v in variants), ""]
     lines += ["## Harness events", "", "| run | events |", "|---|---|"]
     for r in results:
         ev = ", ".join(f"{k} {n}" for k, n in sorted(r["events"].items())) or "none"
