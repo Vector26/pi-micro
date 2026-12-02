@@ -100,6 +100,10 @@ const TEXT_CAP = 4000;
 const CODE_AS_TEXT = "the reply was writing code as text";
 /** Chars of a stopped reply's reasoning handed back: pi drops a stopped reply, conclusion included. */
 const THINK_TAIL = 1000;
+/** Spaces and tabs in a row that no code or prose needs (seen live: Gemma emitted 10k spaces after an apostrophe). */
+const BLANK_RUN = 200;
+const BLANK = "the reply turned into blank space";
+const BLANK_RE = new RegExp(`[ \\t]{${BLANK_RUN}}`);
 
 /** The request payload with a thinking cap, or undefined to leave it as it is. */
 export function withThinkingCap(model: unknown, payload: unknown): Record<string, unknown> | undefined {
@@ -160,6 +164,7 @@ export default function piMicro(pi: ExtensionAPI) {
 	// thinking watchdog
 	let thinking = "";
 	let textChars = 0; // text in this reply before any tool call
+	let blankRun = 0; // spaces and tabs in a row at the end of this reply's stream
 	let toolStarted = false;
 	let runner = false; // bin/headless.mjs drives this session
 	pi.events.on(RUNNER, () => {
@@ -589,6 +594,7 @@ export default function piMicro(pi: ExtensionAPI) {
 		quiet = false;
 		thinking = "";
 		textChars = 0;
+		blankRun = 0;
 		toolStarted = false;
 		nextLoopProbe = LOOP_PROBE * 4;
 	});
@@ -597,6 +603,16 @@ export default function piMicro(pi: ExtensionAPI) {
 		const ev = event.assistantMessageEvent as { type: string; delta?: string };
 		if (ev.type === "toolcall_start") toolStarted = true;
 		if (ev.type === "text_delta" && ev.delta) textChars += ev.delta.length;
+		if (ev.type === "thinking_delta" && ev.delta) thinking += ev.delta;
+		if ((ev.type === "text_delta" || ev.type === "thinking_delta") && ev.delta) {
+			// The run carried over from earlier chunks, then this chunk: a run may span chunks or end inside one.
+			const seen = " ".repeat(Math.min(blankRun, BLANK_RUN)) + ev.delta;
+			blankRun = /[ \t]*$/.exec(seen)?.[0].length ?? 0;
+			if (BLANK_RE.test(seen) && on("watchdog") && !tripped && !quiet) {
+				trip(ctx, BLANK, thinking.length);
+				return;
+			}
+		}
 		// Code typed as text never runs and is lost, and it runs on to the output limit (minutes each).
 		if (ev.type === "text_delta" && on("watchdog") && !toolStarted && textChars > TEXT_CAP && !tripped && !quiet) {
 			trip(ctx, CODE_AS_TEXT, textChars);
@@ -621,7 +637,6 @@ export default function piMicro(pi: ExtensionAPI) {
 		}
 		if (!on("watchdog") || tripped || quiet) return;
 		if (ev.type !== "thinking_delta" || !ev.delta) return;
-		thinking += ev.delta;
 		let reason = "";
 		const budget = cfg.thinkBudget * 2 ** Math.min(stalls, 2);
 		if (thinking.length > budget) reason = `thinking passed ${budget} chars`;
@@ -645,7 +660,7 @@ export default function piMicro(pi: ExtensionAPI) {
 		trips++;
 		stalls++;
 		const hard = ctx.hasUI || runner;
-		stoppedAt = hard && reason !== CODE_AS_TEXT ? thinking.slice(-THINK_TAIL).trim() : "";
+		stoppedAt = hard && reason !== CODE_AS_TEXT ? thinking.trimEnd().slice(-THINK_TAIL).trim() : "";
 		log("watchdog", { reason, chars, mode: hard ? "abort" : "steer" });
 		if (!hard) {
 			quiet = true;
@@ -673,7 +688,7 @@ export default function piMicro(pi: ExtensionAPI) {
 			(reason === CODE_AS_TEXT
 				? "Text does not run and is lost. Put code in files with the write tool; write a big file in pieces (the first part with write, the rest with edit)."
 				: reached
-					? "Do not start over: take the next action that reasoning points to now (one tool call). Keep any further reasoning short."
+					? `${reason === BLANK ? "Ignore the blank space. " : ""}Do not start over: take the next action that reasoning points to now (one tool call). Keep any further reasoning short.`
 					: "Do not restart the same deliberation. Pick the single most likely next action and do it now (one tool call or a short answer). Keep any reasoning under 150 words.")
 		);
 	}

@@ -251,6 +251,32 @@ test("watchdog (headless runner): the stopped reasoning is handed back, and the 
 	assert.deepEqual(replies, ["aborted", "toolUse", "aborted", "stop"], "the reply after a stop gets twice the budget; after an action, the base budget again");
 });
 
+test("watchdog (headless runner): a reply that turns into blank space is stopped at once, its reasoning handed back (seen live: 10k spaces)", async (t) => {
+	const { session, faux, events } = await harness(t, { streamed: true });
+	const answer = "So the test expects 3 but LPUSH l b a returns 2: the test is wrong, maybe it'";
+	let resumed = "";
+	faux.setResponses([
+		fauxAssistantMessage([fauxThinking(`Looking at the list code.\n${answer}${" ".repeat(3000)}`), fauxText("…")]),
+		((ctx: Context) => {
+			resumed = allSeen(ctx);
+			return say("Fixed the test.");
+		}) as never,
+	]);
+	await session.prompt("Explain the layout of this repository briefly please");
+	assert.equal(faux.getPendingResponseCount(), 0);
+	const w = events().find((e) => e.event === "watchdog");
+	assert.equal(w?.reason, "the reply turned into blank space");
+	assert.ok((w?.chars as number) < 1000, `stopped near the start of the blank run, not at the budget (${w?.chars} chars)`);
+	assert.match(resumed, /a stopped reply is not kept, so here is its end[\s\S]*the test is wrong, maybe it'»[\s\S]*Ignore the blank space\. Do not start over/);
+});
+
+test("watchdog: deep indentation in a reply is not blank space", async (t) => {
+	const { session, faux, events } = await harness(t, { streamed: true });
+	faux.setResponses([say(`The fix is one line:\n\`\`\`\n${" ".repeat(150)}return 1\n\`\`\``)]);
+	await session.prompt("Explain the layout of this repository briefly please");
+	assert.equal(events().filter((e) => e.event === "watchdog").length, 0);
+});
+
 test("watchdog (headless runner): code typed as text is cut short and sent to files (seen live: 34k chars per reply on Redis)", async (t) => {
 	const { session, faux, cwd, events } = await harness(t);
 	const code = "```python\n" + "def handler(cmd):\n    return cmd.upper()\n\n".repeat(150) + "```";
