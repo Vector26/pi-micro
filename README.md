@@ -58,7 +58,8 @@ pi-micro -p "the test in tests/test_parser.py fails, fix it"  # headless, one re
 pi-micro-sandbox python3 -m pytest -q                         # run the model's code yourself, sandboxed
 ```
 
-In the TUI, `/goal` shows the goal it is holding and `/agenda` shows its plan. pi-micro keeps its own settings,
+In the TUI, `/goal` shows the goal it is holding, `/agenda` its plan, `/checkpoints` its git checkpoints and
+`/knowledge` what it remembers about this project. pi-micro keeps its own settings,
 models and sessions in its `agent/` folder, so your normal `~/.pi` setup is never touched.
 
 ### 🧠 Pick a model
@@ -108,6 +109,10 @@ flowchart LR
 | **Small-model failures** | thinking loops, text tool calls, cut-off writes, lost goal | watchdog, text-call detection, cut-off notes, goal pinned to every call |
 | **Your files** | commands run on your machine | sandbox with no network; destructive actions need your typed approval after a dry run |
 | **Context** | compacted at the end of a run or after an overflow | old tool output clipped; agenda-shaped compaction mid-run |
+| **Downloads** | the model runs `git clone` itself | a `clone` tool the harness runs: https only, no hooks or submodules, you approve each download |
+| **History** | commits when asked, or never | a git checkpoint after every green step, on a private ref; your branch, HEAD and staged files untouched |
+| **YAGNI** | a line in the prompt | measured at review: new dependencies, new manifests, functions nothing calls |
+| **Memory** | none between sessions | a per-project file with the verified check command and lessons, kept outside the project |
 
 **The price:** on easy tasks pi-micro spends 2-3x the turns of stock pi. On the hard project the extra rigor paid
 off: 44/46 hidden tests against 38/46 ([results](#-results)).
@@ -148,6 +153,15 @@ What the model actually sees at the end of each call:
 [pi-micro] GOAL: «Build a todo CLI with priorities and JSON storage» · STEP 2/3 «priorities» · BUILD: make the check pass with the least code. CHECK FAILING — 1 failed, 4 passed.
 ```
 
+### Working like an engineer
+
+| | What happens | You see |
+|---|---|---|
+| 📥 **clone** | The model asks for a repository with a reason. The harness checks the URL (https only, no credentials or `..`), shows you a card, then clones it in the sandbox with network on for that one command: `--depth 1`, no submodules, hooks off, objects checked. Headless runs clone only from hosts listed in `PI_MICRO_CLONE_HOSTS` (none by default). | the URL, the folder, the reason; Deny / Allow |
+| 💾 **checkpoints** | Each step that turns the check green is committed to `refs/pi-micro/checkpoints` through a private git index. A folder without git gets a new repository; a subfolder of another repository gets none. Your branch, HEAD and staged files are never touched. | `Git checkpoint 3bc5262 saved` in the step's result; `/checkpoints`; go back with `git restore --source=<sha> -- .` |
+| ✂️ **YAGNI audit** | At REVIEW the harness measures what was added: new dependencies (manifests and imports), top-level functions and classes nothing calls, files nothing imports. The model removes each one or says in one line why it stays. | `[pi-micro YAGNI] Measured by the harness…` |
+| 🧠 **knowledge** | The check command that passed and up to 20 `LESSON:` lines the model writes at review go to `~/.local/state/pi-micro/knowledge/<hash of the project path>.md`, outside the project so a cloned repository cannot plant one. The next session starts with them. | `/knowledge` |
+
 ### One tool call, end to end
 
 ```mermaid
@@ -181,8 +195,9 @@ sequenceDiagram
 - **Stuck in BUILD**: after 3 changes in a row that leave the check failing, the line adds: stop editing, read the
   failure, name its cause in one line, then change one thing. Exit code 126/127 (the check command itself is
   missing) says to fix the brief's check.
-- **Stopping early**: a headless run that stops in PLAN, TEST or BUILD is sent back with its phase line (twice per
-  request at most). With a UI, a stop with a question is legitimate; a status report without one is sent back once.
+- **Stopping early**: a headless run that stops in PLAN, TEST or BUILD is sent back with its phase line. A model that
+  changed files since the last follow-up is working, so only stops in a row without a change count: the second ends
+  the run. With a UI, a stop with a question is legitimate; a status report without one is sent back once.
   A tool call written as text (`brief(summary=…)` in a code block) is named and sent back. A request that never
   tried to change a file is a question, and its answer stands.
 - **Short replies**: prose is capped at 100 words (code blocks do not count).
@@ -204,6 +219,7 @@ sequenceDiagram
 | ✂️ **aging** | tool output older than the newest 4 is clipped, in steps of 4 so the KV cache stays warm | `lib/compact.ts` |
 | 🗜️ **compact** | mid-run virtual cut at 40-70% fill, replaced by an agenda checkpoint (pi itself only compacts at the end of a run) | `lib/compact.ts` |
 | 🚧 **gates** | phase gates; an unseen edit gets the file's text back; a write that deletes most of a big file is stopped once; the 3rd identical call is blocked | `lib/gates.ts` |
+| 🧠 **knowledge** | what earlier sessions verified and learned about this project, added to the system prompt | `lib/knowledge.ts` |
 
 <details>
 <summary><b>More on the layers</b></summary>
@@ -297,6 +313,11 @@ Cells are micro · plain.
   passed while functions and the CLI were never built. Per-step tests keep whole features from being skipped.
 - Hand-testing finds what hidden tests miss: both variants crash on a directory argument (e1), accept
   `to_roman(3.5)` (e2), accept empty task text (m1) and raise AttributeError for `apply_code(None)` (m2).
+- `redis-20261202-1938` (x1-redis, expert, opt-in, 60 minutes): pi-micro **2/59**, stock pi **0/59**. Both are
+  beyond this model in one run. Stock pi's server never starts (`Any` used without its import) and it stopped after
+  13 minutes without running it. pi-micro's server takes 200 clients and pub/sub, but drops the connection on
+  SET, GET and INCR; it was tracing that crash when its second follow-up ran out at 35 minutes. The cap now counts
+  only stops without a file change. An earlier run was cut short by a power failure.
 
 </details>
 
@@ -324,7 +345,9 @@ turns, tokens and every harness event. `--notify` POSTs a one-line summary to `1
 |---|---|---|
 | `PI_MICRO_PROVIDER`, `PI_MICRO_MODEL` | `llama-gpu`, `gemma-4-26b-a4b` | Model (from `agent/models.json`) |
 | `PI_MICRO_THINKING` | `low` | Starting thinking level |
-| `PI_MICRO_OFF` | — | Layers to disable: anchor, watchdog, aging, compact, gates (safety is not a layer) |
+| `PI_MICRO_OFF` | — | Layers to disable: anchor, watchdog, aging, compact, gates, knowledge (safety is not a layer) |
+| `PI_MICRO_CLONE_HOSTS` | — (none) | Hosts a headless run may clone from, e.g. `github.com,gitlab.com`; with a UI you approve each clone |
+| `PI_MICRO_KNOWLEDGE_DIR` | `~/.local/state/pi-micro/knowledge` | Per-project knowledge files |
 | `PI_MICRO_THINK_BUDGET` | `6000` | Thinking chars per message before the watchdog fires |
 | `PI_MICRO_AGING_KEEP` | `4` | Tool results kept whole |
 | `PI_MICRO_COMPACT_AT` / `_AT_MILESTONE` | `0.7` / `0.4` | Context fill for a virtual cut |
@@ -347,6 +370,8 @@ npm test   # = scripts/test.sh, Node >= 22.18
 - `tests/lib.test.ts` covers every pure module.
 - `tests/harness.test.ts` runs real pi `AgentSession`s with pi's faux model playing a small model, and asserts on the
   exact context it receives.
+- `tests/engineer.test.ts` covers clone validation and approval, checkpoints, the YAGNI audit and knowledge across
+  sessions; `tests/headless.test.ts` covers the headless runner's loop rules and command line.
 - `tests/safety.test.ts` covers the classifier, the workspace guard, the sandbox with real containers (network, home,
   `/etc`, `/usr`, sudo, docker socket, groups, timeout kill, git hooks) and the approval flow end to end. Docker tests
   are skipped when Docker is absent.
@@ -358,7 +383,12 @@ npm test   # = scripts/test.sh, Node >= 22.18
 - Code the model writes is untrusted when *you* run it outside the sandbox; use `pi-micro-sandbox`.
 - Your own `!command` lines in the TUI run on the host, as in stock pi.
 - pi does not await `turn_end`/`agent_end` handlers, so a follow-up queued there can miss a run that is already
-  stopping. The CHECK line in the pin covers it; in `-p` mode a missed follow-up is only logged (`gate_missed`).
+  stopping. `pi-micro -p` therefore runs through pi-micro's own runner (`bin/headless.mjs`), which waits for every
+  handler before it ends a run; with a UI a missed follow-up is sent once the session is idle. Bare
+  `pi -p -e extensions/pi-micro.ts` would drop it.
+- `LESSON:` lines are written by the model, so text in a cloned repository could steer what it remembers. Read them
+  with `/knowledge`; delete the file to forget.
+- `clone` needs Docker containers to resolve DNS (default bridge network, the host's DNS servers).
 - The anchor, gates and follow-ups act between LLM calls; only the watchdog intervenes mid-reply.
 - The check runs after every change, inside the 120 s sandbox limit: name a fast subset as the brief's check when
   the full suite takes minutes.
@@ -367,5 +397,5 @@ npm test   # = scripts/test.sh, Node >= 22.18
 ---
 
 <div align="center">
-<sub>Built on <a href="https://github.com/badlogic/pi">pi</a> by Mario Zechner (MIT). pi-micro adds extensions, a 140-word system prompt and a launcher; pi's own source is unchanged.</sub>
+<sub>Built on <a href="https://github.com/badlogic/pi">pi</a> by Mario Zechner (MIT). pi-micro adds extensions, a 140-word system prompt, a launcher and a headless runner; pi's own source is unchanged.</sub>
 </div>

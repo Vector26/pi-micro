@@ -4,6 +4,7 @@
  * the harness injects, blocks and compacts. No GPU, no network; the check runs as a stub.
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -53,13 +54,22 @@ test("full path (headless): understand, plan, test first, build, the harness clo
 	assert.match(views[3], /NEXT: STEP 1\/2 «MVP: tool\.py prints 1» · TEST: write a test that fails until this step works/, "object plan items are accepted");
 	assert.match(views[4], /\[pi-micro gate\] Not changed: tool\.py is code, and this step has no failing test yet/);
 	assert.match(views[5], /\[pi-micro\] CHECK FAILING \(exit 1\):\nFAILED tests\/test_tool\.py[\s\S]*NEXT: STEP 1\/2 .* · BUILD: make the check pass/);
-	assert.match(views[6], /CHECK passing\. Step 1 «MVP: tool\.py prints 1» is done \(closed by the harness\)\.\nNEXT: STEP 2\/2 «add --twice» · TEST/);
+	assert.match(
+		views[6],
+		/CHECK passing\. Step 1 «MVP: tool\.py prints 1» is done \(closed by the harness\)\. Git checkpoint [0-9a-f]{7,} saved \(a new git repository holds them\)\.\nNEXT: STEP 2\/2 «add --twice» · TEST/,
+	);
 	assert.match(views[7], /Not closed: TEST comes first/);
 	assert.match(views[8], /CHECK FAILING \(exit 1\)[\s\S]*1 failed, 1 passed[\s\S]*BUILD/);
 	assert.match(views[9], /Step 2 «add --twice» is done[\s\S]*\[pi-micro REVIEW\] Goal \(verbatim\): «Create tool\.py[\s\S]*C1\. it works as asked\nC2\. a check passes/);
 	assert.match(views[9], /· REVIEW: every step passes/);
 	assert.equal(faux.getPendingResponseCount(), 0, "no follow-up after the review answer");
 	assert.equal(checks.length, 5, "once at the brief, then once per change");
+	// Each green step is a commit on refs/pi-micro/checkpoints; the user's HEAD and index are untouched.
+	const log = spawnSync("git", ["log", "--format=%s", "refs/pi-micro/checkpoints"], { cwd, encoding: "utf8" }).stdout.trim().split("\n");
+	assert.equal(log.length, 2);
+	assert.match(log[0], /^pi-micro: step 2 «add --twice», check passing/);
+	assert.notEqual(spawnSync("git", ["rev-parse", "-q", "--verify", "HEAD"], { cwd }).status, 0, "no commit on the user's branch");
+	assert.match(views[9], /LESSON: <it>/, "the review asks for a lesson for later sessions");
 	assert.ok(readFileSync(join(cwd, "tool.py"), "utf8").includes("twice"));
 	const kinds = events().map((e) => e.event);
 	assert.equal(kinds.filter((k) => k === "step_done").length, 2);
@@ -285,4 +295,25 @@ test("thinking is capped at the server for local reasoning models only", () => {
 	assert.equal(withThinkingCap({ ...local, baseUrl: "https://openrouter.ai/api/v1" }, { model: "g" }), undefined, "remote APIs reject unknown fields");
 	assert.equal(withThinkingCap({ ...local, reasoning: false }, { model: "g" }), undefined);
 	assert.equal(withThinkingCap(local, { model: "g", thinking_budget_tokens: 99 }), undefined, "an explicit budget wins");
+});
+
+test("headless stops: the follow-up cap counts stops in a row without a file change (seen live: Redis quit at 35 of 60 min)", async (t) => {
+	const check: CheckRunner = async () => summarize(1, "FAILED tests/test_tool.py::test_prints_one\n1 failed", 1);
+	const { session, faux, events } = await harness(t, { check });
+	faux.setResponses([
+		call("brief", BRIEF),
+		call("agenda", { op: "plan", items: ["write the tool"] }),
+		call("write", { path: "tests/test_tool.py", content: "def test_prints_one(): assert False\n" }),
+		say("Pausing."),
+		call("write", { path: "tool.py", content: "print(0)\n" }),
+		say("Pausing again."),
+		call("write", { path: "tool.py", content: "print(2)\n" }),
+		say("Paused."),
+		say("Still paused."),
+		say("Done waiting."),
+	]);
+	await session.prompt("Create tool.py that prints the number one, with a test");
+	assert.equal(faux.getPendingResponseCount(), 0, "the run went on after every stop that followed a change");
+	const sent = events().filter((e) => e.event === "gate_followup").length;
+	assert.equal(sent, 4, "three after changes, then two in a row without one: the second of those ends the run");
 });

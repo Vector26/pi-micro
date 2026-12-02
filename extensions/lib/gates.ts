@@ -10,11 +10,12 @@
  * and whether a test file changed during the current step (`stepTests`).
  * check() returns a block reason or null.
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { writesFiles } from "./brief.ts";
 import type { FileOps } from "./compact.ts";
 import { removedLines } from "./danger.ts";
+import { workspaceFile } from "./sandbox.ts";
 
 const REPEAT_WINDOW = 12;
 
@@ -87,18 +88,21 @@ export class GateTracker {
 	check(tool: string, input: Record<string, unknown>): string | null {
 		if (tool === "edit" || tool === "write") {
 			const path = this.abs(input.path);
+			// Only files really inside the workspace are read here (on the host); anything else goes to the
+			// sandboxed tool, which cannot see it either.
+			const file = workspaceFile(this.cwd, path);
 			// An edit must match the file's current text. Refusing alone gets ignored by small models
 			// (they resend the same call), so the block hands over the text and counts as the read.
 			// A whole-file write matches nothing; its risk is lost content, measured below.
-			if (tool === "edit" && !this.readPaths.has(path) && existsSync(path) && statSync(path).isFile()) {
+			if (tool === "edit" && !this.readPaths.has(path) && file) {
 				this.readPaths.add(path);
 				return this.block(
 					`Your edit was not applied: you have not seen the current text of ${String(input.path)} (never read, or an edit failed since). ` +
-						`Here it is; redo the edit against exactly this text.\n${excerpt(readFileSync(path, "utf8"))}`,
+						`Here it is; redo the edit against exactly this text.\n${excerpt(readFileSync(file, "utf8"))}`,
 				);
 			}
-			if (tool === "write" && existsSync(path) && statSync(path).isFile()) {
-				const before = readFileSync(path, "utf8");
+			if (tool === "write" && file) {
+				const before = readFileSync(file, "utf8");
 				const after = String(input.content ?? "");
 				const old = before.split("\n").length;
 				const lost = removedLines(before, after).length;
@@ -133,7 +137,9 @@ export class GateTracker {
 		if (this.recent.length > REPEAT_WINDOW) this.recent.shift();
 	}
 
-	onResult(tool: string, input: Record<string, unknown>, isError: boolean, text: string): void {
+	/** Record a tool result; true when it changed files. */
+	onResult(tool: string, input: Record<string, unknown>, isError: boolean, text: string): boolean {
+		let changed = false;
 		const failed = isError || /Command exited with code [1-9]/.test(text);
 		if (tool === "read" && !failed) this.readPaths.add(this.abs(input.path));
 		// The model edited from a stale memory of the file: it must look again before the next edit.
@@ -142,13 +148,15 @@ export class GateTracker {
 			const path = this.abs(input.path);
 			this.readPaths.add(path);
 			(tool === "edit" ? this.edited : this.written).add(path);
-			this.dirty = true;
+			changed = true;
 			// State changed: earlier identical reads/commands are legitimate again.
 			this.recent = this.recent.filter((f) => !f.startsWith("bash|") && !f.startsWith("read|"));
 		}
 		// A failing command may still have written its files (cat > x.py ... && python3 x.py).
-		if (tool === "bash" && writesFiles(String(input.command ?? ""))) this.dirty = true;
+		if (tool === "bash" && writesFiles(String(input.command ?? ""))) changed = true;
+		if (changed) this.dirty = true;
 		if (tool === "bash" || tool === "edit" || tool === "write") this.errorStreak = failed ? this.errorStreak + 1 : 0;
+		return changed;
 	}
 
 	/** Paths relative to cwd, for the compaction summary. */

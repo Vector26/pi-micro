@@ -1,5 +1,6 @@
 /** Shared test harness: a real pi AgentSession driven by pi's faux model. */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ import { type Context, fauxAssistantMessage, fauxText, fauxToolCall, registerFau
 import {
 	AuthStorage,
 	createAgentSession,
+	createEventBus,
 	createCodingTools,
 	DefaultResourceLoader,
 	type ExtensionFactory,
@@ -14,7 +16,9 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "@mariozechner/pi-coding-agent";
-import piMicro, { useCheckRunner } from "../extensions/pi-micro.ts";
+import { drive } from "../bin/headless.mjs";
+import piMicro, { useCheckRunner, useSandboxExec } from "../extensions/pi-micro.ts";
+import type { Exec } from "../extensions/lib/checkpoint.ts";
 import { type CheckRunner, summarize } from "../extensions/lib/check.ts";
 
 const SKILLS = join(import.meta.dirname, "..", "skills");
@@ -38,13 +42,29 @@ export function fakeUI(answers: Record<string, (...a: unknown[]) => unknown> = {
 	return new Proxy({}, { get: (_t, key) => (key === "then" ? undefined : (answers[key as string] ?? (() => undefined))) });
 }
 
+/** Runs the harness's sandbox commands on the host instead (tests only; temp folders). */
+export function hostExec(log: string[][] = []): Exec {
+	return async (argv, cwd) => {
+		log.push(argv);
+		const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", GIT_CONFIG_GLOBAL: "/dev/null" };
+		const r = spawnSync(argv[0], argv.slice(1), { cwd, env, encoding: "buffer", timeout: 60_000 });
+		return { code: r.status, stdout: r.stdout ?? Buffer.alloc(0), stderr: (r.stderr ?? Buffer.alloc(0)).toString().trim() };
+	};
+}
+
 export async function harness(
 	t: { after: (fn: () => void) => void },
-	opts: { contextWindow?: number; env?: Record<string, string>; ui?: boolean | object; factories?: ExtensionFactory[]; check?: CheckRunner } = {},
+	opts: { contextWindow?: number; env?: Record<string, string>; ui?: boolean | object; factories?: ExtensionFactory[]; check?: CheckRunner; exec?: Exec } = {},
 ) {
 	const logDir = mkdtempSync(join(tmpdir(), "pim-log-"));
 	const saved = { ...process.env };
-	Object.assign(process.env, { PI_MICRO_COMPACT_NOTES: "0", PI_MICRO_SEED: "test", PI_MICRO_LOG_DIR: logDir, ...opts.env });
+	Object.assign(process.env, {
+		PI_MICRO_COMPACT_NOTES: "0",
+		PI_MICRO_SEED: "test",
+		PI_MICRO_LOG_DIR: logDir,
+		PI_MICRO_KNOWLEDGE_DIR: mkdtempSync(join(tmpdir(), "pim-know-")),
+		...opts.env,
+	});
 	const provider = `faux-${++seq}`;
 	const faux = registerFauxProvider({
 		provider,
@@ -54,9 +74,11 @@ export async function harness(
 	const cwd = mkdtempSync(join(tmpdir(), "pim-cwd-"));
 	const agentDir = mkdtempSync(join(tmpdir(), "pim-agent-"));
 	const authStorage = AuthStorage.inMemory({ [provider]: { type: "api_key", key: "x" } } as never);
+	const bus = createEventBus();
 	const loader = new DefaultResourceLoader({
 		cwd,
 		agentDir,
+		eventBus: bus,
 		noExtensions: true,
 		noSkills: true,
 		extensionFactories: opts.factories ?? [piMicro],
@@ -81,8 +103,16 @@ export async function harness(
 		checks.push(command);
 		return opts.check ? opts.check(command, dir) : summarize(0, "ok", 1);
 	});
+	// The harness's own commands (git checkpoints, the YAGNI audit) run on the host in the temp folder, never Docker.
+	const execs: string[][] = [];
+	const restoreExec = useSandboxExec(opts.exec ?? hostExec(execs));
 	const errors: string[] = [];
 	const ui = opts.ui === true ? fakeUI() : opts.ui;
+	// Headless sessions run through the same runner as `pi-micro -p`, never pi's bare print-mode loop.
+	if (!ui) {
+		const prompt = session.prompt.bind(session);
+		session.prompt = (async (text: string, o?: unknown) => (o === undefined ? void (await drive(session, bus, text, prompt)) : prompt(text, o as never))) as never;
+	}
 	await session.bindExtensions({
 		onError: (e) => errors.push(`${e.event}: ${e.error}`),
 		...(ui ? { uiContext: ui as never } : {}),
@@ -91,6 +121,7 @@ export async function harness(
 		assert.deepEqual(errors, [], "extension handlers threw");
 		session.dispose();
 		restoreCheck();
+		restoreExec();
 		faux.unregister();
 		process.env = saved;
 	});
@@ -102,7 +133,7 @@ export async function harness(
 			return [];
 		}
 	};
-	return { session, faux, cwd, events, checks };
+	return { session, faux, cwd, events, checks, execs };
 }
 
 export async function until(cond: () => boolean, ms = 3000) {

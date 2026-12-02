@@ -53,6 +53,10 @@ import {
 import { type Layer, loadConfig } from "./lib/config.ts";
 import { briefProblem, CONFIRM, proseWords, REPLY_WORDS, renderBrief, writesFiles, type Brief } from "./lib/brief.ts";
 import { type CheckResult, type CheckRunner, sandboxRunner } from "./lib/check.ts";
+import { checkpoint, type Exec, listCheckpoints } from "./lib/checkpoint.ts";
+import { addLessons, type Knowledge, knowledgePath, knowledgePrompt, lessonsIn, readKnowledge, writeKnowledge } from "./lib/knowledge.ts";
+import { runInSandbox } from "./lib/sandbox.ts";
+import { audit, auditBlock, readManifests } from "./lib/yagni.ts";
 import { type FlowFacts, filterTools, hasTestFiles, isCodePath, isTestPath, type Phase, phaseLine, phaseOf, reviewList, textToolCall, writeTargets } from "./lib/flow.ts";
 import { GateTracker } from "./lib/gates.ts";
 
@@ -63,6 +67,17 @@ const LOOP_PROBE = 240;
 const THINK_TOKENS = 4096;
 
 let checkRunner: CheckRunner = sandboxRunner;
+/** The harness's own sandboxed commands (git checkpoints, the YAGNI audit). */
+let sandboxExec: Exec = (argv, cwd, opts) => runInSandbox({ workspace: cwd, readOnly: [] }, argv, opts);
+/** Tests run them on the host in a temp folder; returns the restore function. */
+export function useSandboxExec(e: Exec): () => void {
+	const prev = sandboxExec;
+	sandboxExec = e;
+	return () => {
+		sandboxExec = prev;
+	};
+}
+const LESSON_ASK = "\nIf something cost you time that a later session should know, end your answer with one line: LESSON: <it>.";
 /** Tests swap the sandbox for a stub; returns the restore function. */
 export function useCheckRunner(r: CheckRunner): () => void {
 	const prev = checkRunner;
@@ -76,6 +91,8 @@ export function useCheckRunner(r: CheckRunner): () => void {
 const TEST_BLOCKS = 3;
 /** Follow-ups per request when a headless run stops before the work is done. */
 const MAX_NUDGES = 2;
+/** Where a headless stop follow-up goes; bin/headless.mjs listens (same string there). */
+export const FOLLOW_UP = "pi-micro:follow-up";
 
 /** The request payload with a thinking cap, or undefined to leave it as it is. */
 export function withThinkingCap(model: unknown, payload: unknown): Record<string, unknown> | undefined {
@@ -110,8 +127,12 @@ export default function piMicro(pi: ExtensionAPI) {
 	let lastCheck: CheckResult | undefined;
 	let hasTests = false;
 	let reviewed = false;
+	let manifests = new Map<string, string | null>();
+	let knowledgeFile = "";
+	let knowledge: Knowledge = { lessons: [] };
 	let redStreak = 0;
 	let nudges = 0;
+	let changedSinceNudge = false; // the cap counts stops in a row without a file change
 	/** This request tried to change files before the brief: it is a build request, not a question. */
 	let wantedChange = false;
 	let checking: Promise<unknown> = Promise.resolve();
@@ -178,6 +199,11 @@ export default function piMicro(pi: ExtensionAPI) {
 				lastCheck = { ok: false, code: null, tail: `the harness could not run the check: ${(e as Error).message}`, ms: 0 };
 			}
 			hasTests = hasTestFiles(cwd, command);
+			// Knowledge: the check command that really passed here, for the next session.
+			if (lastCheck.ok && knowledge.check !== command) {
+				knowledge.check = command;
+				saveKnowledge();
+			}
 			log("check", { why, ok: lastCheck.ok, code: lastCheck.code, ms: lastCheck.ms });
 			return lastCheck;
 		});
@@ -189,13 +215,35 @@ export default function piMicro(pi: ExtensionAPI) {
 		gates.onProgress();
 	}
 
-	/** A step closed (by the model or the harness): reset step facts; say what comes next. */
-	function afterStepClosed(): string {
+	/**
+	 * A step closed (by the model or the harness): reset step facts, save a git checkpoint when it
+	 * closed green, and say what comes next (the REVIEW list carries the measured YAGNI findings).
+	 */
+	async function afterStepClosed(cwd: string, closed?: { id?: string; text?: string }): Promise<string> {
 		gates.onStep();
 		redStreak = 0;
+		let saved = "";
+		if (closed && lastCheck?.ok) {
+			const cp = await checkpoint(sandboxExec, cwd, `pi-micro: step ${closed.id ?? ""} «${clip(closed.text ?? "", 80)}», check passing (${state.brief?.check ?? ""})`);
+			log("checkpoint", { sha: cp.sha, note: cp.note });
+			if (cp.note.startsWith("checkpoint")) saved = ` Git ${cp.note}.`;
+		}
 		const next = phase();
-		if (next === "review") return `\n${reviewList(state)}`;
-		return next ? `\nNEXT: ${phaseLine(next, state, facts(), false)}` : "";
+		if (next === "review") {
+			const findings = await audit(sandboxExec, cwd, manifests, state.brief?.check ?? "");
+			log("yagni", { findings: findings.length });
+			return `${saved}\n${reviewList(state)}${auditBlock(findings)}${on("knowledge") ? LESSON_ASK : ""}`;
+		}
+		return `${saved}${next ? `\nNEXT: ${phaseLine(next, state, facts(), false)}` : ""}`;
+	}
+
+	function saveKnowledge(): void {
+		if (!on("knowledge") || !knowledgeFile) return;
+		try {
+			writeKnowledge(knowledgeFile, gates.cwd, knowledge);
+		} catch {
+			/* knowledge never breaks the agent */
+		}
 	}
 
 	function resetFlow(): void {
@@ -219,6 +267,9 @@ export default function piMicro(pi: ExtensionAPI) {
 		workAfterCut = 0;
 		resetFlow();
 		hasTests = hasTestFiles(ctx.cwd, state.brief?.check);
+		manifests = readManifests(ctx.cwd);
+		knowledgeFile = knowledgePath(ctx.cwd);
+		knowledge = readKnowledge(knowledgeFile);
 		log("session_start", { goal: state.goal.slice(0, 200), agenda: state.agenda.length, off: [...cfg.off] });
 		status(ctx);
 	});
@@ -239,8 +290,9 @@ export default function piMicro(pi: ExtensionAPI) {
 		persist();
 	});
 
-	pi.on("before_agent_start", async () => {
+	pi.on("before_agent_start", async (event) => {
 		nudges = 0;
+		changedSinceNudge = false;
 		wantedChange = false;
 		trips = 0;
 		brevityTrips = 0;
@@ -248,6 +300,10 @@ export default function piMicro(pi: ExtensionAPI) {
 			pi.setThinkingLevel(savedThinking);
 			savedThinking = undefined;
 		}
+		// Re-read each request: another session, or the user, may have changed it.
+		if (knowledgeFile) knowledge = readKnowledge(knowledgeFile);
+		const known = on("knowledge") ? knowledgePrompt(knowledge) : "";
+		if (known) return { systemPrompt: `${event.systemPrompt}\n\n${known}` };
 	});
 
 	// ---------------------------------------------------------------- agenda tool + commands
@@ -302,6 +358,7 @@ export default function piMicro(pi: ExtensionAPI) {
 				id: params.id === undefined ? undefined : String(params.id),
 				parent: params.parent === undefined ? undefined : String(params.parent),
 			} as AgendaOp;
+			const closing = activePath(state).task; // the step op=done closes, for its checkpoint
 			const result = applyOp(state, op); // AgendaError -> tool error result with the message
 			state = result.state;
 			if (op.op === "block" && op.note) state = addFailed(state, `${op.id ?? "step"}: ${op.note}`);
@@ -310,7 +367,7 @@ export default function piMicro(pi: ExtensionAPI) {
 				persist();
 			}
 			if (result.milestoneDone) boundaryCallId = toolCallId;
-			const next = ["plan", "done", "block", "start"].includes(op.op) && on("gates") ? afterStepClosed() : "";
+			const next = ["plan", "done", "block", "start"].includes(op.op) && on("gates") ? await afterStepClosed(ctx.cwd, op.op === "done" ? closing : undefined) : "";
 			log("agenda", { op: op.op, id: op.id, milestoneDone: result.milestoneDone });
 			status(ctx);
 			return { content: [{ type: "text", text: result.message + next }], details: { op: op.op } };
@@ -392,6 +449,21 @@ export default function piMicro(pi: ExtensionAPI) {
 			}
 			ctx.ui.notify(state.goal ? `Goal: ${state.goal}` : "No goal yet: your first request becomes the goal, or use /goal <text>", "info");
 			status(ctx);
+		},
+	});
+
+	pi.registerCommand("checkpoints", {
+		description: "List the git checkpoints pi-micro saved after each green step",
+		handler: async (_args, ctx) => {
+			ctx.ui.notify(await listCheckpoints(sandboxExec, ctx.cwd), "info");
+		},
+	});
+
+	pi.registerCommand("knowledge", {
+		description: "Show what pi-micro carries over to the next session in this project",
+		handler: async (_args, ctx) => {
+			const text = knowledgePrompt(knowledge);
+			ctx.ui.notify(text ? `${text}\n(${knowledgeFile})` : `Nothing learned yet for this project (${knowledgeFile}).`, "info");
 		},
 	});
 
@@ -605,7 +677,7 @@ export default function piMicro(pi: ExtensionAPI) {
 		const text = textOf(event.content);
 		const input = event.input as Record<string, unknown>;
 		const before = phase();
-		gates.onResult(event.toolName, input, event.isError, text);
+		if (gates.onResult(event.toolName, input, event.isError, text)) changedSinceNudge = true;
 		if (event.toolName === "bash" && gates.errorStreak >= 2) {
 			state = addFailed(state, `\`${String(input.command ?? "").slice(0, 90)}\` -> ${text.trim().split("\n").pop()?.slice(0, 60) ?? "error"}`);
 		}
@@ -622,7 +694,7 @@ export default function piMicro(pi: ExtensionAPI) {
 			markProgress();
 			persist();
 			log("step_done", { id: task?.id });
-			note = `CHECK passing. Step ${task?.id ?? ""} «${clip(task?.text ?? "", 100)}» is done (closed by the harness).${afterStepClosed()}`;
+			note = `CHECK passing. Step ${task?.id ?? ""} «${clip(task?.text ?? "", 100)}» is done (closed by the harness).${await afterStepClosed(ctx.cwd, task)}`;
 			status(ctx);
 		} else if (r.ok) {
 			note =
@@ -645,6 +717,13 @@ export default function piMicro(pi: ExtensionAPI) {
 		if (quiet) return; // the watchdog already queued a steer for this reply: the run goes on with it
 		const now = phase();
 		if (!now) return;
+		if ((now === "review" || now === "done") && on("knowledge")) {
+			const added = addLessons(knowledge, lessonsIn(textOf(msg.content)));
+			if (added) {
+				saveKnowledge();
+				log("lesson", { added });
+			}
+		}
 		if (now === "review") reviewed = true;
 		const reply = textOf(msg.content);
 		const questions = (reply.match(/\?/g) ?? []).length;
@@ -664,11 +743,16 @@ export default function piMicro(pi: ExtensionAPI) {
 		} else {
 			nudge = `[pi-micro] Not finished.${questions ? " Nobody can answer questions in this run: decide, note it, continue." : ""} ${phaseLine(now, state, facts(), false)}`;
 		}
+		// A model that changed files since the last follow-up is working, not stuck: the cap starts again.
+		if (changedSinceNudge) nudges = 0;
 		if (!nudge || nudges >= (ctx.hasUI ? 1 : MAX_NUDGES)) return;
 		nudges++;
+		changedSinceNudge = false;
 		log("gate_followup", { phase: now, nudge: nudge.slice(0, 160) });
 		pendingGate = nudge;
-		pi.sendMessage({ customType: "pi-micro-gate", content: nudge, display: true }, { deliverAs: "followUp" });
+		// Headless: pi does not wait for this handler, so a follow-up queued here could miss the stopping run.
+		// The run's end hands it to pi-micro's runner instead (agent_end below, bin/headless.mjs).
+		if (ctx.hasUI) pi.sendMessage({ customType: "pi-micro-gate", content: nudge, display: true }, { deliverAs: "followUp" });
 	});
 
 	/** Start a new turn once the finished run has unwound (UI sessions only; print mode has exited). */
@@ -697,11 +781,12 @@ export default function piMicro(pi: ExtensionAPI) {
 			return;
 		}
 		if (!pendingGate) return;
-		// The loop stopped before our turn_end follow-up was queued (handlers are not awaited).
 		const nudge = pendingGate;
 		pendingGate = "";
+		// UI: the loop stopped before our turn_end follow-up was queued (handlers are not awaited).
 		if (ctx.hasUI) sendWhenIdle(ctx, "pi-micro-gate", nudge);
-		else log("gate_missed", { nudge: nudge.slice(0, 160) });
+		// Headless: the runner sends it once pi has finished every handler for this run.
+		else pi.events.emit(FOLLOW_UP, nudge);
 	});
 
 	// ---------------------------------------------------------------- persisted compaction

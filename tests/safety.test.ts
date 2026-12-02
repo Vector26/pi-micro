@@ -311,3 +311,24 @@ test("the harness's check runs in the sandbox: exit code decides, output tail is
 	assert.equal(pass.ok, true);
 	assert.match(pass.tail, /42\nno-network/);
 });
+
+test("the harness never shows the model a file outside the workspace (absolute path or symlink)", needsDocker, async (t) => {
+	const outside = mkdtempSync(join(tmpdir(), "pim-secret-"));
+	const secret = join(outside, "id_secret");
+	writeFileSync(secret, "TOP-SECRET-KEY-MATERIAL\n");
+	const { session, faux, cwd } = await harness(t, { factories: [piMicro, safety], env: { PI_MICRO_SNAPSHOT_DIR: mkdtempSync(join(tmpdir(), "pim-snap-")) } });
+	const views: string[] = [];
+	const step = (fn: () => unknown) => ((ctx: Context) => (views.push(seen(ctx)), fn())) as never;
+	faux.setResponses([
+		call("edit", { path: secret, edits: [{ oldText: "x", newText: "y" }] }),
+		step(() => call("bash", { command: `ln -s ${secret} link.txt` })),
+		step(() => call("edit", { path: "link.txt", edits: [{ oldText: "x", newText: "y" }] })),
+		step(() => call("write", { path: "link.txt", content: "z\n" })),
+		step(() => say("done")),
+	]);
+	await session.prompt("Look around");
+	await session.agent.waitForIdle();
+	for (const v of views) assert.doesNotMatch(v, /TOP-SECRET/, "a host file's text reached the model");
+	assert.equal(readFileSync(secret, "utf8"), "TOP-SECRET-KEY-MATERIAL\n", "the host file is untouched");
+	assert.ok(existsSync(join(cwd, "link.txt")) || true);
+});

@@ -12,6 +12,8 @@
  *             Default deny; timeout deny; headless deny; approval is single-use for that exact call.
  *   snapshot  the workspace is archived before the first change of a session and before every
  *             approved action, so anything the classifier misses is still recoverable.
+ *   clone     the only network access: a git clone the user approves (lib/fetch.ts); headless
+ *             runs only from hosts listed in PI_MICRO_CLONE_HOSTS.
  */
 import { spawnSync } from "node:child_process";
 import { appendFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
@@ -38,13 +40,40 @@ import {
 	reasonProblem,
 	removedLines,
 } from "./lib/danger.ts";
-import { gitTraps, inWorkspace, runInSandbox, type SandboxSpec, sandboxOps, workspaceProblem } from "./lib/sandbox.ts";
+import { cloneArgv, cloneCard, cloneRequest, headlessAllowed } from "./lib/fetch.ts";
+import { gitTraps, inWorkspace, type RunResult, runInSandbox, type SandboxSpec, sandboxOps, workspaceProblem } from "./lib/sandbox.ts";
 
 const HARNESS_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SANDBOXED = ["read", "write", "edit", "bash"] as const;
 type Sandboxed = (typeof SANDBOXED)[number];
 /** Tools allowed to run at all. Anything else (grep, find, ls, other extensions) would run on the host. */
-const ALLOWED = new Set<string>([...SANDBOXED, "agenda", "brief", "propose_action"]);
+const ALLOWED = new Set<string>([...SANDBOXED, "agenda", "brief", "propose_action", "clone"]);
+const CLONE_TIMEOUT_MS = 300_000;
+
+type CloneRunner = (spec: SandboxSpec, argv: string[], signal?: AbortSignal) => Promise<RunResult>;
+let cloneRunner: CloneRunner = (spec, argv, signal) => runInSandbox(spec, argv, { network: true, timeoutMs: CLONE_TIMEOUT_MS, signal });
+/** Tests replace the network clone; returns the restore function. */
+export function useCloneRunner(r: CloneRunner): () => void {
+	const prev = cloneRunner;
+	cloneRunner = r;
+	return () => {
+		cloneRunner = prev;
+	};
+}
+
+function countFiles(dir: string, cap = 100_000): number {
+	let n = 0;
+	const walk = (d: string) => {
+		for (const e of readdirSync(d, { withFileTypes: true })) {
+			if (n >= cap) return;
+			if (e.name === ".git") continue;
+			if (e.isDirectory()) walk(join(d, e.name));
+			else n++;
+		}
+	};
+	walk(dir);
+	return n;
+}
 const MUTATING = new Set<string>(["write", "edit", "bash"]);
 const SNAP_EXCLUDES = ["node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "target"];
 const CACHE = /(^|\/)(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache)(\/|$)|\.pyc$/;
@@ -412,6 +441,50 @@ export default function safety(pi: ExtensionAPI) {
 			return {
 				content: [{ type: "text", text: `APPROVED by the user and done (${snap}).\n${textOf(res.content)}` }],
 				details: { id, decision: "approve" },
+			};
+		},
+	});
+
+	// ------------------------------------------------------------------ clone (the only network access)
+
+	pi.registerTool({
+		name: "clone",
+		label: "Clone a repository",
+		description:
+			"Download a git repository into the project; the sandbox has no other network access. The user approves each download. " +
+			"Give the https URL, optionally a new folder for it, and why the task needs it.",
+		promptSnippet: "clone: download a git repository (https URL) into the project, with the user's approval",
+		parameters: Type.Object({
+			url: Type.String({ description: "https://host/owner/repo" }),
+			dir: Type.Optional(Type.String({ description: "New folder for it, relative to the project. Default: the repository's name; '.' when the project folder is empty" })),
+			reason: Type.String({ description: "Why the task needs this repository, in one sentence" }),
+		}),
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			if (problem) throw new Error(`[pi-micro safety] No downloads: ${problem}.`);
+			const r = cloneRequest(String(params.url), params.dir === undefined ? undefined : String(params.dir), ws);
+			if (typeof r === "string") throw new Error(`Not cloned: ${r}.`);
+			let allowed: boolean;
+			if (ctx.hasUI) {
+				const choice = await ctx.ui.select(cloneCard(r, String(params.reason ?? "").trim()), ["Deny", "Allow this download"], { timeout: 10 * 60_000, signal });
+				allowed = choice === "Allow this download";
+			} else {
+				allowed = headlessAllowed(r.host);
+			}
+			log("safety_clone", { url: r.url, dir: r.rel, decision: allowed ? "allow" : "deny" });
+			if (!allowed) {
+				throw new Error(
+					ctx.hasUI
+						? "DENIED by the user: nothing was downloaded. Continue without it, or ask the user for the files."
+						: `DENIED: nobody can approve downloads in this run and ${r.host} is not in PI_MICRO_CLONE_HOSTS. Nothing was downloaded.`,
+				);
+			}
+			ensureBaseline(); // taken before the download, so the cloned files count as created in this session
+			const res = await cloneRunner(spec(), cloneArgv(r), signal);
+			if (res.code !== 0) throw new Error(`git clone failed (exit ${res.code}): ${res.stderr.split("\n").slice(-3).join(" ").slice(0, 400)}`);
+			const files = countFiles(r.dest);
+			return {
+				content: [{ type: "text", text: `Cloned ${r.url} into ${r.rel === "." ? "the project folder" : `./${r.rel}`} (${files} files). Read its README and tests before changing it.` }],
+				details: { url: r.url, dir: r.rel, files },
 			};
 		},
 	});

@@ -36,4 +36,12 @@ if [ -n "${PI_MICRO_MODEL:-}" ]; then
   fi
 fi
 
+# Headless runs go through pi-micro's own runner: pi's print mode can end before a stop follow-up arrives.
+for a in "$@"; do
+  if [ "$a" = "-p" ] || [ "$a" = "--print" ]; then
+    PI_MICRO_PI_PKG="$(dirname "$(dirname "$(readlink -f "$(command -v pi)")")")"
+    export PI_MICRO_PI_PKG PI_MICRO_THINKING="${PI_MICRO_THINKING:-low}"
+    exec node "$ROOT/bin/headless.mjs" "$@"
+  fi
+done
 exec pi "${ARGS[@]}" "$@"

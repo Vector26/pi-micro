@@ -3,7 +3,7 @@
  * parameters: short thinking, few full tool outputs, early compaction.
  */
 
-export const LAYERS = ["anchor", "watchdog", "aging", "compact", "gates"] as const;
+export const LAYERS = ["anchor", "watchdog", "aging", "compact", "gates", "knowledge"] as const;
 export type Layer = (typeof LAYERS)[number];
 
 export interface MicroConfig {

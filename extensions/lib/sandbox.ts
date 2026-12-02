@@ -8,9 +8,9 @@
  * Fails closed: if Docker is unavailable the tools error; nothing ever runs on the host.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
-import { join, relative } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 
 export const IMAGE = "pi-micro-sandbox:1";
 const ETC_FILES = ["passwd", "group", "nsswitch.conf", "ld.so.cache", "ld.so.conf", "ld.so.conf.d", "alternatives", "ssl", "localtime", "python3", "bash.bashrc", "inputrc", "os-release", "mime.types"];
@@ -29,7 +29,7 @@ export interface RunResult {
 }
 
 /** The docker argv for one sandboxed command. Pure: everything is decided here, testable. */
-export function dockerArgs(spec: SandboxSpec, name: string, cwd: string, argv: string[], interactive: boolean): string[] {
+export function dockerArgs(spec: SandboxSpec, name: string, cwd: string, argv: string[], interactive: boolean, network = false): string[] {
 	const { uid, gid } = userInfo();
 	const pyUser = join(homedir(), ".local/lib/python3.12/site-packages");
 	const mounts: string[] = ["--mount", "type=bind,src=/usr,dst=/usr,readonly"];
@@ -41,7 +41,8 @@ export function dockerArgs(spec: SandboxSpec, name: string, cwd: string, argv: s
 	for (const p of ro) if (existsSync(p)) mounts.push("--mount", `type=bind,src=${p},dst=${p},readonly`);
 	return [
 		"run", "--rm", ...(interactive ? ["-i"] : []), "--name", name,
-		"--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+		// Network only for the harness's own approved git clone (lib/fetch.ts), never for the model's commands.
+		"--network", network ? "bridge" : "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--user", `${uid}:${gid}`, "--pids-limit", "256", "--memory", "2g", "--cpus", "4", "--log-driver", "none",
 		"--tmpfs", "/tmp:rw,size=512m,mode=1777", "--tmpfs", "/run:rw,size=8m",
 		...mounts,
@@ -89,9 +90,9 @@ const RISKY_GIT = /^\s*(fsmonitor|hookspath|sshcommand|pager|editor|askpass|gitp
  */
 export function gitTraps(ws: string): string[] {
 	const found: string[] = [];
-	const cfg = join(ws, ".git/config");
+	const cfg = workspaceFile(ws, ".git/config");
 	try {
-		for (const line of readFileSync(cfg, "utf8").split("\n")) if (RISKY_GIT.test(line)) found.push(`.git/config: ${line.trim()}`);
+		if (cfg) for (const line of readFileSync(cfg, "utf8").split("\n")) if (RISKY_GIT.test(line)) found.push(`.git/config: ${line.trim()}`);
 	} catch {
 		/* no repo */
 	}
@@ -101,6 +102,22 @@ export function gitTraps(ws: string): string[] {
 		/* no hooks dir */
 	}
 	return found;
+}
+
+/**
+ * The real path of a regular file inside the workspace, or null. The harness reads some files on
+ * the HOST (to hand an unseen file's text to the model, to measure a write): a path outside the
+ * workspace, or a symlink the model made that points out of it, must never be followed there.
+ */
+export function workspaceFile(ws: string, p: string): string | null {
+	try {
+		const root = realpathSync(ws);
+		const real = realpathSync(isAbsolute(p) ? p : resolve(ws, p));
+		if (real !== root && !real.startsWith(`${root}/`)) return null;
+		return statSync(real).isFile() ? real : null;
+	} catch {
+		return null;
+	}
 }
 
 /** Path relative to the workspace when inside it, else null. */
@@ -132,12 +149,12 @@ let seq = 0;
 export function runInSandbox(
 	spec: SandboxSpec,
 	argv: string[],
-	opts: { cwd?: string; stdin?: string | Buffer; signal?: AbortSignal; timeoutMs?: number; onData?: (d: Buffer) => void } = {},
+	opts: { cwd?: string; stdin?: string | Buffer; signal?: AbortSignal; timeoutMs?: number; onData?: (d: Buffer) => void; network?: boolean } = {},
 ): Promise<RunResult> {
 	ensureImage();
 	const cwd = opts.cwd && insideSandbox(spec, opts.cwd) ? opts.cwd : spec.workspace;
 	const name = `pi-micro-${process.pid}-${Date.now().toString(36)}-${++seq}`;
-	const child = spawn("docker", dockerArgs(spec, name, cwd, argv, opts.stdin !== undefined), { stdio: ["pipe", "pipe", "pipe"] });
+	const child = spawn("docker", dockerArgs(spec, name, cwd, argv, opts.stdin !== undefined, opts.network), { stdio: ["pipe", "pipe", "pipe"] });
 	const out: Buffer[] = [];
 	let err = "";
 	let killed = false;
