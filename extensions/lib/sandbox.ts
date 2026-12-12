@@ -1,18 +1,37 @@
 /**
  * Physical isolation for everything the model does. read/write/edit/bash run as one-shot
  * Docker containers built only from read-only host mounts (/usr, a few /etc files, the user
- * Python packages) plus the workspace, the only writable path:
+ * Python packages) plus the workspace, the only writable path. On macOS the host's binaries
+ * cannot run in Docker's Linux VM, so the system comes from a pinned Debian image instead,
+ * and only the workspace is mounted. Either way:
  *   no network, own PID namespace, no capabilities, no-new-privileges (no sudo),
  *   uid 1000 without supplementary groups (no docker socket), /home hidden, /tmp private,
  *   memory/CPU/process limits, and no host environment variables.
  * Fails closed: if Docker is unavailable the tools error; nothing ever runs on the host.
  */
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
-export const IMAGE = "pi-micro-sandbox:1";
+/** Debian with Python 3.12, pinned by digest (multi-arch index). The image tag follows from the recipe. */
+const MAC_BASE = "python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64";
+
+/**
+ * The sandbox image for this host. Linux: an empty skeleton, the host's /usr is mounted in, nothing
+ * is pulled. macOS: the host's /usr holds Mach-O binaries, so the image brings its own Linux system.
+ */
+export function sandboxImage(platform: NodeJS.Platform = process.platform): { tag: string; dockerfile: string | null } {
+	if (platform !== "darwin") return { tag: "pi-micro-sandbox:1", dockerfile: null };
+	const dockerfile = [
+		`FROM ${MAC_BASE}`,
+		"RUN apt-get update && apt-get install -y --no-install-recommends git file patch && rm -rf /var/lib/apt/lists/*",
+		"RUN pip install --no-cache-dir --root-user-action=ignore pytest==9.2.0",
+	].join("\n");
+	// A changed recipe gets a new tag, so a Mac never keeps running an image built from an old one.
+	return { tag: `pi-micro-sandbox:1-debian-${createHash("sha256").update(dockerfile).digest("hex").slice(0, 12)}`, dockerfile };
+}
 const ETC_FILES = ["passwd", "group", "nsswitch.conf", "ld.so.cache", "ld.so.conf", "ld.so.conf.d", "alternatives", "ssl", "localtime", "python3", "bash.bashrc", "inputrc", "os-release", "mime.types"];
 
 export interface SandboxSpec {
@@ -29,12 +48,24 @@ export interface RunResult {
 }
 
 /** The docker argv for one sandboxed command. Pure: everything is decided here, testable. */
-export function dockerArgs(spec: SandboxSpec, name: string, cwd: string, argv: string[], interactive: boolean, network = false): string[] {
+export function dockerArgs(
+	spec: SandboxSpec,
+	name: string,
+	cwd: string,
+	argv: string[],
+	interactive: boolean,
+	network = false,
+	platform: NodeJS.Platform = process.platform,
+): string[] {
 	const { uid, gid } = userInfo();
-	const pyUser = join(homedir(), ".local/lib/python3.12/site-packages");
-	const mounts: string[] = ["--mount", "type=bind,src=/usr,dst=/usr,readonly"];
-	for (const f of ETC_FILES) if (existsSync(`/etc/${f}`)) mounts.push("--mount", `type=bind,src=/etc/${f},dst=/etc/${f},readonly`);
-	if (existsSync(pyUser)) mounts.push("--mount", `type=bind,src=${pyUser},dst=/opt/pyuser,readonly`);
+	const image = sandboxImage(platform);
+	const mounts: string[] = [];
+	if (!image.dockerfile) {
+		const pyUser = join(homedir(), ".local/lib/python3.12/site-packages");
+		mounts.push("--mount", "type=bind,src=/usr,dst=/usr,readonly");
+		for (const f of ETC_FILES) if (existsSync(`/etc/${f}`)) mounts.push("--mount", `type=bind,src=/etc/${f},dst=/etc/${f},readonly`);
+		if (existsSync(pyUser)) mounts.push("--mount", `type=bind,src=${pyUser},dst=/opt/pyuser,readonly`);
+	}
 	mounts.push("--mount", `type=bind,src=${spec.workspace},dst=${spec.workspace}`);
 	// Git runs config and hooks on the HOST when the user later uses git here: never let the model write them.
 	const ro = [...spec.readOnly, join(spec.workspace, ".git/config"), join(spec.workspace, ".git/hooks")];
@@ -48,9 +79,9 @@ export function dockerArgs(spec: SandboxSpec, name: string, cwd: string, argv: s
 		...mounts,
 		"-w", cwd,
 		"-e", "HOME=/tmp", "-e", "PATH=/usr/local/bin:/usr/bin:/bin", "-e", "LANG=C.UTF-8",
-		"-e", "PYTHONPATH=/opt/pyuser", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "TERM=dumb",
+		...(image.dockerfile ? [] : ["-e", "PYTHONPATH=/opt/pyuser"]), "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "TERM=dumb",
 		"-e", "GIT_AUTHOR_NAME=pi-micro", "-e", "GIT_AUTHOR_EMAIL=pi-micro@sandbox", "-e", "GIT_COMMITTER_NAME=pi-micro", "-e", "GIT_COMMITTER_EMAIL=pi-micro@sandbox",
-		IMAGE, ...argv,
+		image.tag, ...argv,
 	];
 }
 
@@ -67,7 +98,7 @@ export function insideSandbox(spec: SandboxSpec, cwd: string): boolean {
 export function workspaceProblem(cwd: string, home = homedir(), harness = ""): string | null {
 	let ws: string;
 	try {
-		ws = realpathSync(cwd);
+		ws = realpathSync.native(cwd); // the on-disk letter case: macOS file systems ignore case
 	} catch {
 		return `${cwd} does not exist`;
 	}
@@ -75,6 +106,8 @@ export function workspaceProblem(cwd: string, home = homedir(), harness = ""): s
 	if (ws === "/") return "it is the filesystem root";
 	if (contains(ws, home)) return "it is your home folder (or contains it)";
 	if (/^\/(etc|usr|bin|sbin|lib\w*|boot|var|proc|sys|dev|run|snap|opt|root|srv)(\/|$)/.test(ws)) return "it is a system folder";
+	// macOS: /etc and /var resolve to /private/...; only /private/tmp and the per-user temp folders in /private/var/folders are allowed.
+	if (/^\/(System|Library|Applications|cores|\.vol)(\/|$)|^\/Volumes$|^\/private(?!\/tmp(\/|$)|\/var\/folders\/)(\/|$)/.test(ws)) return "it is a system folder";
 	if (harness && contains(ws, realpathSync(harness))) return "it contains pi-micro itself (the model could rewrite its own safety layer)";
 	for (const secret of [".ssh", ".gnupg", ".aws"]) {
 		if (existsSync(join(ws, secret))) return `it contains ${secret}`;
@@ -128,10 +161,21 @@ export function inWorkspace(ws: string, abs: string): string | null {
 
 let imageReady = false;
 
-/** Build the skeleton image locally if missing (empty dirs + /bin,/lib symlinks into /usr). No download. */
+/**
+ * Build the image locally if missing. Linux: a skeleton (empty dirs + /bin,/lib symlinks into /usr),
+ * no download. macOS: from the pinned Dockerfile, a one-time download of the base image.
+ */
 export function ensureImage(): void {
 	if (imageReady) return;
-	if (spawnSync("docker", ["image", "inspect", IMAGE], { stdio: "ignore" }).status === 0) {
+	const { tag, dockerfile } = sandboxImage();
+	if (spawnSync("docker", ["image", "inspect", tag], { stdio: "ignore" }).status === 0) {
+		imageReady = true;
+		return;
+	}
+	if (dockerfile) {
+		// One-time download of the base image; the timeout stops a stalled pull.
+		const b = spawnSync("docker", ["build", "-q", "-t", tag, "-"], { input: dockerfile, maxBuffer: 16 << 20, timeout: 15 * 60_000 });
+		if (b.status !== 0) throw new Error(`pi-micro sandbox: cannot build image (${b.stderr?.toString().trim().split("\n").slice(-3).join(" ") || b.error?.message || "docker unavailable"})`);
 		imageReady = true;
 		return;
 	}
@@ -139,8 +183,8 @@ export function ensureImage(): void {
 	for (const d of ["usr", "etc", "tmp", "proc", "sys", "dev", "run", "home", "opt", "var/tmp", "mnt"]) mkdirSync(join(root, d), { recursive: true });
 	for (const [link, target] of [["bin", "usr/bin"], ["lib", "usr/lib"], ["lib64", "usr/lib64"], ["sbin", "usr/sbin"]]) symlinkSync(target, join(root, link));
 	const tar = spawnSync("tar", ["-C", root, "-c", "."], { maxBuffer: 1 << 20 });
-	const imp = spawnSync("docker", ["import", "-m", "pi-micro sandbox skeleton", "-", IMAGE], { input: tar.stdout });
-	if (imp.status !== 0) throw new Error(`pi-micro sandbox: cannot build image (${imp.stderr.toString().trim() || "docker unavailable"})`);
+	const imp = spawnSync("docker", ["import", "-m", "pi-micro sandbox skeleton", "-", tag], { input: tar.stdout });
+	if (imp.status !== 0) throw new Error(`pi-micro sandbox: cannot build image (${imp.stderr?.toString().trim() || imp.error?.message || "docker unavailable"})`);
 	imageReady = true;
 }
 
