@@ -4,6 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +14,7 @@ import piMicro from "../extensions/pi-micro.ts";
 import { sandboxRunner, summarize } from "../extensions/lib/check.ts";
 import safety from "../extensions/safety.ts";
 import { classifyBash, classifyEdit, classifyRewrite, confirmPhrase, type FsInfo, impactScript, reasonProblem } from "../extensions/lib/danger.ts";
-import { dockerArgs, gitTraps, runInSandbox, workspaceProblem } from "../extensions/lib/sandbox.ts";
+import { dockerArgs, gitTraps, runInSandbox, sandboxImage, workspaceProblem } from "../extensions/lib/sandbox.ts";
 import { call, fakeUI, harness, say, seen } from "./helpers.ts";
 
 const DOCKER = spawnSync("docker", ["info"], { stdio: "ignore" }).status === 0;
@@ -101,17 +102,46 @@ test("workspace guard: home, system folders and pi-micro itself are refused", ()
 	assert.match(workspaceProblem(ws, homedir(), harnessRoot) ?? "", /\.ssh/);
 });
 
+test("workspace guard on macOS: system folders are refused in any letter case; temp folders stay allowed", { skip: process.platform === "darwin" ? false : "macOS only" }, () => {
+	const refused = ["/private", "/private/etc", "/private/ETC", "/PRIVATE/etc", "/private/var/db", "/System", "/system", "/SYSTEM/Library", "/Library", "/Applications", "/applications", "/Volumes", "/cores"];
+	const checked = refused.filter((p) => existsSync(p));
+	assert.equal(checked.length, refused.length, `missing on this Mac: ${refused.filter((p) => !existsSync(p)).join(", ")}`);
+	for (const p of checked) assert.match(workspaceProblem(p) ?? "", /system/, p);
+	assert.match(workspaceProblem(homedir().toUpperCase()) ?? "", /home/, "home folder in another letter case");
+	assert.equal(workspaceProblem(mkdtempSync(join(tmpdir(), "pim-ws-"))), null, "per-user temp folder (/private/var/folders)");
+	assert.equal(workspaceProblem(mkdtempSync("/private/tmp/pim-ws-")), null, "/private/tmp");
+});
+
+test("sandbox image: the macOS tag changes when its recipe changes", () => {
+	const mac = sandboxImage("darwin");
+	const hash = createHash("sha256").update(mac.dockerfile ?? "").digest("hex").slice(0, 12);
+	assert.equal(mac.tag, `pi-micro-sandbox:1-debian-${hash}`);
+	assert.match(mac.dockerfile ?? "", /pip install .*pytest==\d+\.\d+\.\d+/, "pytest version pinned");
+});
+
 test("sandbox argv: no network, read-only system, only the workspace writable, git internals locked", () => {
 	const ws = mkdtempSync(join(tmpdir(), "pim-ws-"));
 	mkdirSync(join(ws, ".git/hooks"), { recursive: true });
 	writeFileSync(join(ws, ".git/config"), "[core]\n");
-	const a = dockerArgs({ workspace: ws, readOnly: [] }, "n", ws, ["true"], false).join(" ");
-	for (const flag of ["--network none", "--read-only", "--cap-drop ALL", "no-new-privileges", "--pids-limit", "HOME=/tmp"]) assert.ok(a.includes(flag), flag);
-	assert.match(a, /src=\/usr,dst=\/usr,readonly/);
-	assert.match(a, new RegExp(`src=${ws},dst=${ws}(?!,readonly)`));
-	assert.match(a, new RegExp(`src=${ws}/.git/config,dst=${ws}/.git/config,readonly`));
-	assert.match(a, new RegExp(`src=${ws}/.git/hooks,dst=${ws}/.git/hooks,readonly`));
-	assert.doesNotMatch(a, /docker\.sock|src=\/home,|--privileged|--group-add/);
+	for (const platform of ["linux", "darwin"] as const) {
+		const a = dockerArgs({ workspace: ws, readOnly: [] }, "n", ws, ["true"], false, false, platform).join(" ");
+		for (const flag of ["--network none", "--read-only", "--cap-drop ALL", "no-new-privileges", "--pids-limit", "HOME=/tmp"]) assert.ok(a.includes(flag), `${platform}: ${flag}`);
+		assert.match(a, new RegExp(`src=${ws},dst=${ws}(?!,readonly)`));
+		assert.match(a, new RegExp(`src=${ws}/.git/config,dst=${ws}/.git/config,readonly`));
+		assert.match(a, new RegExp(`src=${ws}/.git/hooks,dst=${ws}/.git/hooks,readonly`));
+		assert.doesNotMatch(a, /docker\.sock|src=\/home,|--privileged|--group-add/);
+	}
+	// Linux: the host's own system, read-only, in an empty skeleton image.
+	const linux = dockerArgs({ workspace: ws, readOnly: [] }, "n", ws, ["true"], false, false, "linux").join(" ");
+	assert.match(linux, /src=\/usr,dst=\/usr,readonly/);
+	assert.ok(linux.includes(` ${sandboxImage("linux").tag} `));
+	// macOS: host binaries cannot run in a Linux container; the system comes from the image, never from the Mac.
+	const mac = dockerArgs({ workspace: ws, readOnly: [] }, "n", ws, ["true"], false, false, "darwin").join(" ");
+	assert.doesNotMatch(mac, /src=\/usr|src=\/etc|\/opt\/pyuser/);
+	assert.ok(mac.includes(` ${sandboxImage("darwin").tag} `));
+	assert.notEqual(sandboxImage("darwin").tag, sandboxImage("linux").tag);
+	assert.match(sandboxImage("darwin").dockerfile ?? "", /^FROM python:[\w.-]+@sha256:[0-9a-f]{64}$/m, "base image pinned by digest");
+	assert.equal(sandboxImage("linux").dockerfile, null, "Linux pulls nothing");
 });
 
 test("sandbox: a hostile command cannot reach the network, home, system or sudo", needsDocker, async () => {
