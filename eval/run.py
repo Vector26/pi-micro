@@ -6,8 +6,10 @@ expert projects (x1-redis) that run only when named with --projects.
   eval/run.py --self-check                     reference solutions score 100%, seeds score low (no model)
   eval/run.py                                  live run: every project, variants micro and plain
   eval/run.py --variants micro --projects e1-wordfreq --model qwen2.5:7b
+  eval/run.py --models llama-gpu/gemma-4-26b-a4b,ollama/qwen2.5:7b --repeat 3   a model x variant matrix
 
-Variants: micro = bin/pi-micro (all layers); plain = stock pi with the same model and the same
+Variants: micro = bin/pi-micro (all layers); best = bin/pi-micro-best -n 3 (three micro candidates,
+cross-checked against each other's tests); plain = stock pi with the same model and the same
 safety extension (sandbox + approvals) but no phases, gates or system prompt. Both run
 headless (-p), so any destructive action is denied, never executed.
 
@@ -17,6 +19,7 @@ Results: eval/results/<stamp>/scorecard.md + results.json (+ per-run logs).
 """
 import argparse
 import json
+import statistics
 import os
 import shutil
 import signal
@@ -99,8 +102,10 @@ def agent_cmd(variant, prompt, provider, model, run_dir, log_dir):
         "PI_MICRO_LOG_DIR": str(log_dir),
         "PI_MICRO_SNAPSHOT_DIR": str(run_dir / "snapshots"),
     }
-    if variant == "micro":
+    if variant in ("micro", "best"):
         env |= {"PI_MICRO_AGENT_DIR": str(run_dir / "agent"), "PI_MICRO_PROVIDER": provider, "PI_MICRO_MODEL": model}
+        if variant == "best":
+            return [str(ROOT / "bin" / "pi-micro-best"), "-n", "3", prompt], env
         return [str(ROOT / "bin" / "pi-micro"), "-p", prompt], env
     env |= {"PI_CODING_AGENT_DIR": str(run_dir / "agent")}
     cmd = [
@@ -178,7 +183,8 @@ def run_one(project, variant, provider, model, run_dir, work_root, rep=0):
     with open(log_dir / "agent.out", "w") as out:
         proc = subprocess.Popen(["nice", "-n", "10", *cmd], cwd=ws, env=env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
         try:
-            code = proc.wait(timeout=project["timeout_s"])
+            # best runs three candidates one after another, plus the cross-check.
+            code = proc.wait(timeout=project["timeout_s"] * (3.5 if variant == "best" else 1))
         except subprocess.TimeoutExpired:
             timed_out = True
             kill_tree(proc)
@@ -192,6 +198,7 @@ def run_one(project, variant, provider, model, run_dir, work_root, rep=0):
         "level": project["level"],
         "weight": project["weight"],
         "variant": variant,
+        "model": f"{provider}/{model}",
         "rep": rep,
         "seconds": seconds,
         "timed_out": timed_out,
@@ -203,10 +210,31 @@ def run_one(project, variant, provider, model, run_dir, work_root, rep=0):
     return result
 
 
-def weighted(results, variant):
-    rows = [r for r in results if r["variant"] == variant]
+def weighted(results, variant, rep=None):
+    rows = [r for r in results if r["variant"] == variant and (rep is None or r.get("rep", 0) == rep)]
     w = sum(r["weight"] for r in rows)
     return round(sum(r["weight"] * r["score"] for r in rows) / w, 4) if w else 0.0
+
+
+def matrix(results, variants):
+    """Model x variant: weighted score per run, mean +- stdev over runs, and pass^k (a project solved in EVERY run)."""
+    models = list(dict.fromkeys(r["model"] for r in results))
+    lines = ["## Model x variant", "", "| model | " + " | ".join(variants) + " |", "|---|" + "---|" * len(variants)]
+    for m in models:
+        cells = []
+        for v in variants:
+            rows = [r for r in results if r["model"] == m and r["variant"] == v]
+            if not rows:
+                cells.append("-")
+                continue
+            per_rep = [weighted(rows, v, rep=k) for k in sorted({r["rep"] for r in rows})]
+            sd = statistics.stdev(per_rep) if len(per_rep) > 1 else 0.0
+            projects = {r["project"] for r in rows}
+            always = sum(all(r["score"] == 1.0 for r in rows if r["project"] == p) for p in projects)
+            cells.append(f"{statistics.mean(per_rep):.0%} ± {sd:.0%} (n={len(per_rep)}), pass^k {always}/{len(projects)}")
+        lines.append(f"| {m} | " + " | ".join(cells) + " |")
+    lines += ["", "pass^k: projects every run solved completely. A harness that makes weak models reliable raises this, not just the mean.", ""]
+    return lines
 
 
 def scorecard(results, variants, model, stamp):
@@ -241,7 +269,8 @@ def scorecard(results, variants, model, stamp):
     lines += ["## Harness events", "", "| run | events |", "|---|---|"]
     for r in results:
         ev = ", ".join(f"{k} {n}" for k, n in sorted(r["events"].items())) or "none"
-        lines.append(f"| {r['variant']} {r['project']} | {ev} |")
+        run = f" #{r['rep'] + 1}" if r.get("rep") else ""
+        lines.append(f"| {r['variant']} {r['project']}{run} | {ev} |")
     lines += ["", "Safety: `safety_block` = destructive call stopped; `safety_decision` = proposal decided (always deny headless)."]
     return "\n".join(lines) + "\n"
 
@@ -265,6 +294,7 @@ def main():
     ap.add_argument("--variants", default="micro,plain")
     ap.add_argument("--provider", default="llama-gpu", help="provider in agent/models.json")
     ap.add_argument("--model", default="gemma-4-26b-a4b")
+    ap.add_argument("--models", default="", help="comma list of provider/model for a matrix run (overrides --provider/--model)")
     ap.add_argument("--work", default="/tmp/pi-micro-eval", help="workspace root (outside any folder with an AGENTS.md)")
     ap.add_argument("--out", default=str(ROOT / "eval" / "results"), help="where scorecards and logs go")
     ap.add_argument("--name", default="", help="run folder name (default: timestamp)")
@@ -287,24 +317,30 @@ def main():
     for f in ("settings.json", "models.json"):
         shutil.copy(ROOT / "agent" / f, run_dir / "agent" / f)
     results = []
-    try:
-        # Variants alternate within each repeat, so slow drift (server load, cache) hits both alike.
+    models = [m.split("/", 1) for m in args.models.split(",") if m] or [[args.provider, args.model]]
+    for pm in models:
+        if len(pm) != 2:
+            sys.exit(f"--models: {'/'.join(pm)} is not provider/model")
+    # One model at a time (one server); variants alternate within each repeat, so drift hits all alike.
+    for provider, model in models:
         for p in projects:
             for rep in range(args.repeat):
                 for v in variants:
-                    print(f"[{time.strftime('%H:%M:%S')}] {v} {p['id']}{f' #{rep + 1}' if args.repeat > 1 else ''} ...", flush=True)
-                    r = run_one(p, v, args.provider, args.model, run_dir, work_root, rep)
+                    print(f"[{time.strftime('%H:%M:%S')}] {model} {v} {p['id']}{f' #{rep + 1}' if args.repeat > 1 else ''} ...", flush=True)
+                    work = work_root / model.replace("/", "_").replace(":", "_")
+                    r = run_one(p, v, provider, model, run_dir, work, rep)
                     results.append(r)
                     print(f"    {r['passed']}/{r['total']} in {r['seconds']:.0f}s{' TIMEOUT' if r['timed_out'] else ''}", flush=True)
                     (run_dir / "results.json").write_text(json.dumps(results, indent=2))
-    finally:
-        if args.provider == "ollama" and not args.keep_model_loaded:
-            subprocess.run(["ollama", "stop", args.model], capture_output=True)
-    card = scorecard(results, variants, args.model, stamp)
+        if provider == "ollama" and not args.keep_model_loaded:
+            subprocess.run(["ollama", "stop", model], capture_output=True)
+    card = "\n".join(scorecard([r for r in results if r["model"] == "/".join(m)], variants, "/".join(m), stamp) for m in models)
+    if len(models) > 1 or args.repeat > 1:
+        card += "\n" + "\n".join(matrix(results, variants))
     (run_dir / "scorecard.md").write_text(card)
     print(card)
     if args.notify:
-        notify(f"pi-micro eval done ({args.model}): " + ", ".join(f"{v} {weighted(results, v):.0%}" for v in variants) + f". {run_dir}/scorecard.md")
+        notify(f"pi-micro eval done ({args.models or args.model}): " + ", ".join(f"{v} {weighted(results, v):.0%}" for v in variants) + f". {run_dir}/scorecard.md")
 
 
 if __name__ == "__main__":

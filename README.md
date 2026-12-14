@@ -10,7 +10,7 @@ coding agents that ask before they build, write the test first, prove every chan
 [![pi 0.67.1](https://img.shields.io/badge/pi-0.67.1-7c3aed)](https://github.com/badlogic/pi)
 [![models under 20B](https://img.shields.io/badge/models-under%2020B-0ea5e9)](#-pick-a-model)
 [![Docker sandbox](https://img.shields.io/badge/sandbox-Docker-2496ED?logo=docker&logoColor=white)](#-safety-always-on)
-[![tests](https://img.shields.io/badge/tests-51%20passing-22c55e)](#-tests)
+[![tests](https://img.shields.io/badge/tests-89%20passing-22c55e)](#-tests)
 [![eval](https://img.shields.io/badge/eval-98%25%20vs%20stock%20pi%2082%25-f59e0b)](#-results)
 
 [Install](#-install) · [Run](#-run) · [Why](#-why-pi-micro) · [How it works](#-how-it-works) · [Results](#-results) · [Safety](#-safety-always-on)
@@ -55,6 +55,7 @@ Run it **inside the project folder**: that folder is the only place the model ca
 cd my-project
 pi-micro                                                      # interactive TUI
 pi-micro -p "the test in tests/test_parser.py fails, fix it"  # headless, one request
+pi-micro-best -n 3 "add a --json flag to report.py"          # 3 candidates, cross-checked; the winner is applied
 pi-micro-sandbox python3 -m pytest -q                         # run the model's code yourself, sandboxed
 ```
 
@@ -92,7 +93,7 @@ flowchart LR
     end
     subgraph B["🧩 pi-micro"]
         direction TB
-        b1["140-word prompt +<br/>one instruction per call"] --> b2["The harness picks the phase<br/>from measured facts"]
+        b1["150-word prompt +<br/>one instruction per call"] --> b2["The harness picks the phase<br/>from measured facts"]
         b2 --> b3["Every tool call runs<br/>in a Docker sandbox"]
         b3 --> b4["The harness runs the tests<br/>after every change"]
         b4 --> b5{"Tests green and every<br/>criterion reviewed"}
@@ -141,7 +142,7 @@ stateDiagram-v2
 
 | Phase | When | The model is told | Refused |
 |---|---|---|---|
-| 🔎 **UNDERSTAND** | a goal, no brief | ask at most 3 numbered questions and stop, or call `brief` (headless: call `brief`, open points become assumptions) | any file change; more than 3 questions |
+| 🔎 **UNDERSTAND** | a goal, no brief | settle open points with `ask` (one multiple-choice question per call), then call `brief` (headless: call `brief`, open points become assumptions) | any file change; a 2nd question in one ask; a slot asked twice; more than 5 asks |
 | 🗺️ **PLAN** | brief, no plan | 2-6 steps, step 1 the smallest version that runs end to end | any file change; more than 6 steps |
 | 🧪 **TEST** | open step, no failing test | write a test that fails until this step works | changing code that is not a test |
 | 🔨 **BUILD** | the check fails | make it pass with the least code; the failing line is in view | closing the step while the check fails |
@@ -161,6 +162,21 @@ What the model actually sees at the end of each call:
 | 💾 **checkpoints** | Each step that turns the check green is committed to `refs/pi-micro/checkpoints` through a private git index. A folder without git gets a new repository; a subfolder of another repository gets none. Your branch, HEAD and staged files are never touched. | `Git checkpoint 3bc5262 saved` in the step's result; `/checkpoints`; go back with `git restore --source=<sha> -- .` |
 | ✂️ **YAGNI audit** | At REVIEW the harness measures what was added: new dependencies (manifests and imports), top-level functions and classes nothing calls, files nothing imports. The model removes each one or says in one line why it stays. | `[pi-micro YAGNI] Measured by the harness…` |
 | 🧠 **knowledge** | The check command that passed and up to 20 `LESSON:` lines the model writes at review go to `~/.local/state/pi-micro/knowledge/<hash of the project path>.md`, outside the project so a cloned repository cannot plant one. The next session starts with them. | `/knowledge` |
+
+### Model-proofing: the harness does what a weak model cannot
+
+The aim: the result should not depend on how good the model is. Every layer below replaces a judgment the model
+used to make with something the harness measures or enforces.
+
+| | What happens | Why a weak model needs it |
+|---|---|---|
+| 🔒 **grammar** | Headless PLAN, TEST and BUILD requests carry `tool_choice: "required"`. llama.cpp then samples under a strict grammar built from the offered tools: the reply cannot end until it holds a well-formed call to one of them. (After 30 calls in a row without a file change the requirement lifts, so a run can always end.) | Tool calls typed as prose, calls in the model's own markup, "I will now…" stops: they can no longer be produced, instead of being caught and sent back afterwards. |
+| 🧾 **syntax** | Every changed `.py`, `.js`, `.sh` or `.json` file is parsed at once in the sandbox. An edit that breaks a file which parsed before is **undone** and returned as an error with the parser's line; a whole-file write that does not parse is reported (big files are written in pieces). | The exact error, on the file just changed, before a test run turns it into a confusing traceback three steps later. |
+| ⏪ **rollback** | A baseline checkpoint is saved at the brief. In BUILD, the same failure 4 times in a row (timings and counts masked) or 8 red changes put the **code, never the tests,** back to the last checkpoint; the approach goes on the failed list and the model's view restarts from the agenda summary. The third time the step is given up (blocked). | A weak model patches on top of its own broken patches. A loop is now reversed and bounded, not just named. |
+| 🧬 **mutants** | At REVIEW the harness plants up to 5 small bugs (flipped comparison, swapped boolean, off-by-one) one at a time in the code the run changed, in a scratch copy, and runs the check on each. Survivors are listed for the model to pin with an assertion. | The same model wrote the tests that judge its code; a test that asserts nothing is green too. |
+| 🙋 **ask** | Clarification as a form: five slots (interface, behaviour, errors, constraints, done_when), one 2-4-option question per call, `You decide` and `Other` always offered. The answers go into the brief as *decided by the user*, and the question turns leave the model's view once the brief stands. | Intent comes out of clicks instead of a chat the model has to steer; the build context holds a spec, not a conversation. |
+| 🔭 **scout** | "Where is X done?" with 1-5 search terms: the harness greps (sandboxed), then one model call that sees only the question and the hits answers in ≤80 words with `file:line`. | The main context gets three lines instead of a long hunt through search output. |
+| 🎲 **best-of-N** | `pi-micro-best -n 3` runs three full pi-micro candidates on copies of the project, runs **every candidate's code against every candidate's tests**, and applies only the winner: its own check passes, it passes the most suites, smallest change on a tie. | One rollout of a small model is a coin flip; code that passes independently written tests is far more likely right than code that passes its own. |
 
 ### One tool call, end to end
 
@@ -339,7 +355,13 @@ eval/run.py                                  # pi-micro vs stock pi, every proje
 eval/run.py --variants micro --projects e1-wordfreq,e2-roman-fix
 eval/run.py --projects h1-calc --repeat 3    # compare means, not single runs
 eval/run.py --projects x1-redis              # expert: a Redis-compatible server, up to 1 h per variant
+eval/run.py --variants micro,best --repeat 3 # best-of-3 against one rollout
+eval/run.py --models llama-gpu/gemma-4-26b-a4b,ollama/qwen2.5:7b --repeat 3 --variants micro,plain
 ```
+
+A claim that the harness makes the model matter less needs more than one model and one run: `--models` runs a
+model x variant matrix and the scorecard adds mean ± stdev over runs and **pass^k**, the projects that every run
+solved completely.
 
 `x1-redis` (opt-in) asks for a Redis-compatible server: RESP2 with pipelining, expiry, lists with BLPOP, hashes,
 MULTI/EXEC, pub/sub and append-only persistence, graded by 59 tests that start the server and talk to it over a socket.
@@ -355,7 +377,10 @@ turns, tokens and every harness event. `--notify` POSTs a one-line summary to `1
 |---|---|---|
 | `PI_MICRO_PROVIDER`, `PI_MICRO_MODEL` | `llama-gpu`, `gemma-4-26b-a4b` | Model (from `agent/models.json`) |
 | `PI_MICRO_THINKING` | `low` | Starting thinking level |
-| `PI_MICRO_OFF` | — | Layers to disable: anchor, watchdog, aging, compact, gates, knowledge (safety is not a layer) |
+| `PI_MICRO_OFF` | — | Layers to disable: anchor, watchdog, aging, compact, gates, knowledge, grammar, syntax, rollback, mutants, ask, scout (safety is not a layer) |
+| `PI_MICRO_MUTANTS` | `5` | Mutants tried at REVIEW (`0` = none) |
+| `PI_MICRO_RESULT_FILE` | — | Write the run's brief and last check here as JSON (used by `pi-micro-best`) |
+| `PI_MICRO_BEST_TIMEOUT` | `40` | Minutes per `pi-micro-best` candidate |
 | `PI_MICRO_CLONE_HOSTS` | — (none) | Hosts a headless run may clone from, e.g. `github.com,gitlab.com`; with a UI you approve each clone |
 | `PI_MICRO_KNOWLEDGE_DIR` | `~/.local/state/pi-micro/knowledge` | Per-project knowledge files |
 | `PI_MICRO_THINK_BUDGET` | `6000` | Thinking chars per message before the watchdog fires |
@@ -382,6 +407,9 @@ npm test   # = scripts/test.sh, Node >= 22.18
   exact context it receives.
 - `tests/engineer.test.ts` covers clone validation and approval, checkpoints, the YAGNI audit and knowledge across
   sessions; `tests/headless.test.ts` covers the headless runner's loop rules and command line.
+- `tests/sota.test.ts` covers the model-proofing layers: the grammar requirement, the syntax undo, rollback with a
+  fresh view, mutants, the ask form and its removal from the view, and the scout's fresh context;
+  `tests/best.test.ts` covers best-of-N ranking with a candidate whose own tests are too weak to catch its bug.
 - `tests/safety.test.ts` covers the classifier, the workspace guard, the sandbox with real containers (network, home,
   `/etc`, `/usr`, sudo, docker socket, groups, timeout kill, git hooks) and the approval flow end to end. Docker tests
   are skipped when Docker is absent.
@@ -402,10 +430,13 @@ npm test   # = scripts/test.sh, Node >= 22.18
 - The anchor, gates and follow-ups act between LLM calls; only the watchdog intervenes mid-reply.
 - The check runs after every change, for at most 5x its slowest finished run (30-120 s): name a fast subset as the
   brief's check when the full suite takes minutes.
-- Measured on one live model so far (Gemma 4 26B-A4B).
+- Measured on one live model so far (Gemma 4 26B-A4B); the eval now supports a model matrix, but it has not been run.
+- The grammar needs a server that honours `tool_choice: "required"` (llama.cpp with `--jinja` does). For Gemma 4,
+  llama.cpp's grammar fixes the tool names and the argument syntax but not yet the argument schema.
+- Mutants are line-based and language-agnostic: they find unpinned comparisons and booleans, not every gap.
 
 ---
 
 <div align="center">
-<sub>Built on <a href="https://github.com/badlogic/pi">pi</a> by Mario Zechner (MIT). pi-micro adds extensions, a 140-word system prompt, a launcher and a headless runner; pi's own source is unchanged.</sub>
+<sub>Built on <a href="https://github.com/badlogic/pi">pi</a> by Mario Zechner (MIT). pi-micro adds extensions, a 150-word system prompt, a launcher and a headless runner; pi's own source is unchanged.</sub>
 </div>
