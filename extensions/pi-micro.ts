@@ -473,6 +473,7 @@ export default function piMicro(pi: ExtensionAPI) {
 		changedSinceNudge = false;
 		unrunNudges = 0;
 		wantedChange = false;
+		idleCalls = 0;
 		trips = 0;
 		stalls = 0;
 		brevityTrips = 0;
