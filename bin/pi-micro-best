@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Best-of-N: run pi-micro N times on copies of this project, cross-check every candidate's code against every
+# candidate's tests, and copy only the winner's changes back. See scripts/best.ts.
+#   cd my-project && pi-micro-best -n 3 "add a --json flag to report.py"
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+NODE="$(bash "$ROOT/scripts/node22.sh")"
+exec "$NODE" --no-warnings "$ROOT/scripts/best.ts" "$@"

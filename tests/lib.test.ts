@@ -281,7 +281,7 @@ test("flow: the phase follows from measured facts only", () => {
 	// Seen live on Redis: the model's own test expected the wrong LPUSH count, and it went back and forth for 20 minutes.
 	assert.match(phaseLine("build", s, { ...f, check: red, redStreak: 3 }, false), /make it show: call the failing code directly in a few lines and print the full error\. A test can be wrong too: if what it expects contradicts the goal's words, fix the test\.$/);
 	assert.match(phaseLine("build", s, { ...f, check: { ...red, code: 127 } }, false), /check command itself is not found/);
-	assert.match(phaseLine("understand", s, f, true), /Ask at most 3 numbered questions/);
+	assert.match(phaseLine("understand", s, f, true), /Call ask: one question with 2-4 short options/);
 	assert.match(phaseLine("understand", s, f, false), /nobody can answer questions/);
 	s = applyOp(applyOp(s, { op: "done" }).state, { op: "done" }).state;
 	assert.equal(phaseOf(s, { ...f, check: green }), "review");

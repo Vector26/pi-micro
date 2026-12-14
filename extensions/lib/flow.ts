@@ -40,10 +40,10 @@ export function phaseOf(s: MicroState, f: FlowFacts): Phase | null {
 	return f.reviewed ? "done" : "review";
 }
 
-const READ_ONLY = ["read", "bash", "grep", "find", "ls", "propose_action"];
+const READ_ONLY = ["read", "bash", "grep", "find", "ls", "propose_action", "scout"];
 /** Tools the model is shown per phase (null: all). Fewer choices, fewer wrong turns. */
 export const TOOLS_FOR: Record<Phase, string[] | null> = {
-	understand: [...READ_ONLY, "brief", "clone"],
+	understand: [...READ_ONLY, "ask", "brief", "clone"],
 	plan: [...READ_ONLY, "agenda", "brief", "clone"],
 	test: null,
 	build: null,
@@ -61,6 +61,41 @@ export function filterTools(payload: unknown, phase: Phase | null): Record<strin
 	return tools.length === p.tools.length ? undefined : { ...p, tools };
 }
 
+/**
+ * Phases where a reply without a tool call is never the right move: the harness would only send the model
+ * back. Headless only: with a user present, a question is a legitimate stop.
+ */
+export function mustAct(phase: Phase | null, ui: boolean): boolean {
+	return !ui && (phase === "plan" || phase === "test" || phase === "build");
+}
+
+/**
+ * Constrained decoding: `tool_choice: "required"` on an OpenAI-style request. llama.cpp then samples under
+ * a strict (not lazy) grammar built from the tool list: the reply cannot end until it holds a well-formed
+ * call to one of the offered tools, so a tool call typed as prose, or a stop with "I will now...", cannot
+ * be produced at all. Undefined: leave the payload as it is.
+ */
+export function requireToolCall(model: unknown, payload: unknown, phase: Phase | null, ui: boolean): Record<string, unknown> | undefined {
+	const m = model as { api?: string } | undefined;
+	const p = payload as Record<string, unknown> | undefined;
+	if (!mustAct(phase, ui) || m?.api !== "openai-completions" || !p || typeof p !== "object") return undefined;
+	if (!Array.isArray(p.tools) || !p.tools.length || "tool_choice" in p) return undefined;
+	return { ...p, tool_choice: "required" };
+}
+
+/**
+ * The failure with what changes run to run taken out (timings, addresses, counts of passed tests), so the
+ * same failure twice gives the same signature even when the output around it differs.
+ */
+export function failureSignature(tail: string): string {
+	return tail
+		.split("\n")
+		.filter((l) => !/^\s*$/.test(l) && !/^=+ .*(passed|failed|error).* in [\d.]+s/.test(l))
+		.map((l) => l.replace(/0x[0-9a-f]+/gi, "0x").replace(/\b\d+(\.\d+)?(ms|s)\b/g, "T").replace(/\b\d+ passed\b/g, "N passed"))
+		.join("\n")
+		.trim();
+}
+
 function stepLabel(s: MicroState): string {
 	const { task } = activePath(s);
 	const all = leafItems(s);
@@ -73,7 +108,7 @@ export function phaseLine(phase: Phase, s: MicroState, f: FlowFacts, ui: boolean
 	switch (phase) {
 		case "understand":
 			return ui
-				? "UNDERSTAND: unclear what to build? Ask at most 3 numbered questions (under 100 words) and stop. Clear? Call brief."
+				? "UNDERSTAND: unclear what to build? Call ask: one question with 2-4 short options for each open point that changes the result (at most 5). Clear? Call brief."
 				: "UNDERSTAND: nobody can answer questions in this run. Read what you need, then call brief (open points go in assumptions).";
 		case "plan":
 			return "PLAN: call agenda op=plan with 2-6 steps. Step 1 is the smallest version that runs end to end; then one feature per step, easiest first.";

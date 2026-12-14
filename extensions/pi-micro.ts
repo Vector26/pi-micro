@@ -16,8 +16,8 @@
  * turn_end/agent_end handlers. Anything that must reach the model is therefore either put in
  * the context hook (pin) or a tool result (check outcome), or queued while the turn is still running.
  */
-import { appendFileSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import { complete, StringEnum, Type } from "@mariozechner/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { convertToLlm, estimateTokens, serializeConversation } from "@mariozechner/pi-coding-agent";
@@ -51,13 +51,47 @@ import {
 	type VirtualCut,
 } from "./lib/compact.ts";
 import { type Layer, loadConfig } from "./lib/config.ts";
-import { briefProblem, CONFIRM, proseWords, REPLY_WORDS, renderBrief, writesFiles, type Brief } from "./lib/brief.ts";
+import {
+	ASK_EXTRA,
+	askProblem,
+	briefProblem,
+	CONFIRM,
+	decisionLines,
+	MAX_ASKS,
+	openSlots,
+	proseWords,
+	REPLY_WORDS,
+	renderBrief,
+	SLOT_HINT,
+	SLOTS,
+	writesFiles,
+	type Brief,
+	type Slot,
+} from "./lib/brief.ts";
 import { type CheckResult, type CheckRunner, checkTimeout, sandboxRunner } from "./lib/check.ts";
-import { checkpoint, type Exec, listCheckpoints } from "./lib/checkpoint.ts";
+import { changedSince, checkpoint, type Exec, listCheckpoints, restoreFiles } from "./lib/checkpoint.ts";
 import { addLessons, type Knowledge, knowledgePath, knowledgePrompt, lessonsIn, readKnowledge, writeKnowledge } from "./lib/knowledge.ts";
-import { runInSandbox } from "./lib/sandbox.ts";
+import { mutantBlock, survivors } from "./lib/mutate.ts";
+import { runInSandbox, workspaceFile } from "./lib/sandbox.ts";
+import { scoutProblem, scoutPrompt, searchHits } from "./lib/scout.ts";
+import { parserFor, syntaxError } from "./lib/syntax.ts";
 import { audit, auditBlock, readManifests } from "./lib/yagni.ts";
-import { type FlowFacts, filterTools, hasTestFiles, isCodePath, isTestPath, nativeToolCall, type Phase, phaseLine, phaseOf, reviewList, textToolCall, writeTargets } from "./lib/flow.ts";
+import {
+	type FlowFacts,
+	failureSignature,
+	filterTools,
+	hasTestFiles,
+	isCodePath,
+	isTestPath,
+	nativeToolCall,
+	type Phase,
+	phaseLine,
+	phaseOf,
+	requireToolCall,
+	reviewList,
+	textToolCall,
+	writeTargets,
+} from "./lib/flow.ts";
 import { GateTracker } from "./lib/gates.ts";
 
 const STATE_ENTRY = "pi-micro-state";
@@ -107,6 +141,13 @@ const BLANK_RUN = 200;
 const BLANK = "the reply turned into blank space";
 const LOOPING = "thinking is repeating itself";
 const BLANK_RE = new RegExp(`[ \\t]{${BLANK_RUN}}`);
+/** The same failure this many times in a row in BUILD, or this many red changes: the attempt is rolled back. */
+const SAME_FAIL = 4;
+const RED_LIMIT = 8;
+/** Rollbacks per step; the next trigger gives the step up (blocked), so a step can never loop forever. */
+const MAX_ROLLBACKS = 2;
+/** Tool calls in a row without a file change after which a reply is no longer forced to be a tool call. */
+const FORCE_IDLE_CAP = 30;
 
 /** The request payload with a thinking cap, or undefined to leave it as it is. */
 export function withThinkingCap(model: unknown, payload: unknown): Record<string, unknown> | undefined {
@@ -136,6 +177,29 @@ function textOf(content: unknown): string {
 		.join("\n");
 }
 
+/**
+ * The view without the clarification turns: assistant messages that only called ask, and their results.
+ * A group is kept when the next message is not an assistant reply (two user turns in a row break templates).
+ */
+export function dropAsks<T extends Msg>(messages: T[]): T[] {
+	const out: T[] = [];
+	for (let i = 0; i < messages.length; i++) {
+		const m = messages[i];
+		const calls = m.role === "assistant" && Array.isArray(m.content) ? (m.content as { type?: string; name?: string; id?: string }[]).filter((c) => c?.type === "toolCall") : [];
+		if (calls.length && calls.every((c) => c.name === "ask")) {
+			const ids = new Set(calls.map((c) => c.id));
+			let j = i + 1;
+			while (j < messages.length && messages[j].role === "toolResult" && ids.has(messages[j].toolCallId)) j++;
+			if (messages[j]?.role === "assistant") {
+				i = j - 1;
+				continue;
+			}
+		}
+		out.push(m);
+	}
+	return out;
+}
+
 export default function piMicro(pi: ExtensionAPI) {
 	const cfg = loadConfig();
 	const on = (layer: Layer) => !cfg.off.has(layer);
@@ -159,6 +223,15 @@ export default function piMicro(pi: ExtensionAPI) {
 	/** This request tried to change files before the brief: it is a build request, not a question. */
 	let wantedChange = false;
 	let checking: Promise<unknown> = Promise.resolve();
+	// rollback (circuit breaker): the last checkpoint, and how the current step has been failing
+	let lastSha = "";
+	let lastSig = "";
+	let sameFail = 0;
+	let rollbacks = 0;
+	let resetView = false; // after a rollback the next call starts from a fresh view
+	let idleCalls = 0; // tool calls since the last file change
+	/** File text before an edit, by tool call id, for the syntax gate's undo. */
+	const preEdit = new Map<string, string>();
 
 	// compaction bookkeeping
 	let cut: VirtualCut | undefined;
@@ -216,6 +289,16 @@ export default function piMicro(pi: ExtensionAPI) {
 		return on("gates") ? phaseOf(state, facts()) : null;
 	}
 
+	/** The run's outcome for pi-micro-best (PI_MICRO_RESULT_FILE). */
+	function writeResult(): void {
+		if (!cfg.resultFile) return;
+		try {
+			writeFileSync(cfg.resultFile, JSON.stringify({ goal: state.goal, phase: phase(), brief: state.brief ?? null, check: lastCheck ?? null, failed: state.failed }, null, 2));
+		} catch {
+			/* never breaks the agent */
+		}
+	}
+
 	function status(ctx: ExtensionContext): void {
 		if (!ctx.hasUI) return;
 		const { task } = activePath(state);
@@ -244,6 +327,7 @@ export default function piMicro(pi: ExtensionAPI) {
 				saveKnowledge();
 			}
 			log("check", { why, ok: lastCheck.ok, code: lastCheck.code, ms: lastCheck.ms });
+			writeResult();
 			return lastCheck;
 		});
 		checking = run.catch(() => undefined);
@@ -261,17 +345,29 @@ export default function piMicro(pi: ExtensionAPI) {
 	async function afterStepClosed(cwd: string, closed?: { id?: string; text?: string }): Promise<string> {
 		gates.onStep();
 		redStreak = 0;
+		sameFail = 0;
+		lastSig = "";
+		rollbacks = 0;
 		let saved = "";
 		if (closed && lastCheck?.ok) {
 			const cp = await checkpoint(sandboxExec, cwd, `pi-micro: step ${closed.id ?? ""} «${clip(closed.text ?? "", 80)}», check passing (${state.brief?.check ?? ""})`);
 			log("checkpoint", { sha: cp.sha, note: cp.note });
+			if (cp.sha) lastSha = cp.sha;
 			if (cp.note.startsWith("checkpoint")) saved = ` Git ${cp.note}.`;
 		}
 		const next = phase();
 		if (next === "review") {
-			const findings = await audit(sandboxExec, cwd, manifests, state.brief?.check ?? "");
+			const check = state.brief?.check ?? "";
+			const findings = await audit(sandboxExec, cwd, manifests, check);
 			log("yagni", { findings: findings.length });
-			return `${saved}\n${reviewList(state)}${auditBlock(findings)}${on("knowledge") ? LESSON_ASK : ""}`;
+			let mutants = "";
+			if (on("mutants") && cfg.mutants > 0 && lastCheck?.ok && check) {
+				const files = [...new Set([...gates.written, ...gates.edited])].filter((f) => isCodePath(f) && !isTestPath(relative(cwd, f), check) && workspaceFile(cwd, f));
+				const m = await survivors(checkRunner, cwd, check, files, cfg.mutants, checkTimeout(slowest.ms));
+				log("mutants", { tried: m.tried, survived: m.lines.length });
+				mutants = mutantBlock(m.lines, m.tried);
+			}
+			return `${saved}\n${reviewList(state)}${auditBlock(findings)}${mutants}${on("knowledge") ? LESSON_ASK : ""}`;
 		}
 		return `${saved}${next ? `\nNEXT: ${phaseLine(next, state, facts(), false)}` : ""}`;
 	}
@@ -290,7 +386,50 @@ export default function piMicro(pi: ExtensionAPI) {
 		hasTests = false;
 		reviewed = false;
 		redStreak = 0;
+		sameFail = 0;
+		lastSig = "";
+		rollbacks = 0;
 		gates.onStep();
+	}
+
+	/**
+	 * The circuit breaker for a step that keeps failing the same way: the code (never the tests) goes back to
+	 * the last checkpoint, the failed approach is recorded, and the model's view restarts from a summary, so
+	 * it does not keep patching on top of its own broken attempts. After MAX_ROLLBACKS the step is given up.
+	 * Returns the note for the tool result, or "" when nothing could be rolled back.
+	 */
+	async function rollback(cwd: string, r: CheckResult): Promise<string> {
+		const check = state.brief?.check ?? "";
+		const { task } = activePath(state);
+		const last = clip(r.tail.split("\n").pop() ?? "", 120);
+		const why = sameFail >= SAME_FAIL ? `the same failure ${sameFail} times in a row` : `${redStreak} changes in a row and the check still fails`;
+		if (rollbacks >= MAX_ROLLBACKS) {
+			const res = applyOp(state, { op: "block", note: `harness: ${why} after ${rollbacks} rollbacks` } as AgendaOp);
+			state = addFailed(res.state, `step ${task?.id ?? "?"} given up: ${last}`);
+			markProgress();
+			persist();
+			log("step_blocked", { id: task?.id, why });
+			return `[pi-micro ROLLBACK] ${why}, after ${rollbacks} rollbacks: the harness gave step ${task?.id ?? ""} up (blocked).${await afterStepClosed(cwd)}`;
+		}
+		const changed = await changedSince(sandboxExec, cwd, lastSha);
+		const code = (changed ?? []).filter(([, p]) => !p.startsWith(".git/") && !isTestPath(p, check));
+		if (!code.length || !(await restoreFiles(sandboxExec, cwd, lastSha, code))) return "";
+		rollbacks++;
+		state = addFailed(state, `step ${task?.id ?? "?"} attempt rolled back (${why}): ${last}`);
+		persist();
+		for (const [, p] of code) gates.readPaths.delete(gates.abs(p));
+		redStreak = 0;
+		sameFail = 0;
+		lastSig = "";
+		gates.dirty = true;
+		resetView = true;
+		log("rollback", { sha: lastSha, files: code.length, why, n: rollbacks });
+		const now = await runCheck(cwd, "rollback");
+		return (
+			`[pi-micro ROLLBACK] ${why} («${last}»). The harness put ${code.length} code file(s) back to checkpoint ${lastSha} (your tests stay: ${code.map(([, p]) => p).join(", ").slice(0, 200)}) ` +
+			"and cleared those attempts from your view. That approach is recorded as failed: read the failing test and the code again, then try a different approach." +
+			(now ? `\nCHECK now: ${now.ok ? "passing" : `FAILING (exit ${now.code})\n${now.tail}`}` : "")
+		);
 	}
 
 	// ---------------------------------------------------------------- session lifecycle
@@ -435,6 +574,7 @@ export default function piMicro(pi: ExtensionAPI) {
 				summary: params.summary.trim(),
 				criteria: list(params.criteria),
 				assumptions: list(params.assumptions),
+				...(state.answers?.length ? { decisions: decisionLines(state.answers) } : {}),
 				check: String(params.check ?? "").trim(),
 				by: ctx.hasUI ? "user" : "headless",
 			};
@@ -450,8 +590,8 @@ export default function piMicro(pi: ExtensionAPI) {
 							{
 								type: "text",
 								text: fix?.trim()
-									? `The user did not confirm the brief. Their correction: «${fix.trim()}». If anything is still unclear, ask (at most 3 questions, under 100 words) and stop; otherwise call brief again with the correction.`
-									: "The user did not confirm the brief. Ask what is wrong (at most 3 short questions, under 100 words), then stop and wait for the answer.",
+									? `The user did not confirm the brief. Their correction: «${fix.trim()}». If anything is still unclear, call ask (one question, 2-4 options); otherwise call brief again with the correction.`
+									: "The user did not confirm the brief. Find out what is wrong with ask (one question, 2-4 options), or stop and wait for the user.",
 							},
 						],
 						details: { confirmed: false },
@@ -464,6 +604,14 @@ export default function piMicro(pi: ExtensionAPI) {
 			log("brief", { confirmed: draft.by === "user", criteria: draft.criteria.length, assumptions: draft.assumptions.length });
 			// The starting point, measured: a bug fix shows its failing test here.
 			const r = on("gates") ? await runCheck(ctx.cwd, "brief") : undefined;
+			// A baseline checkpoint, so even the first step can be rolled back to where the work started.
+			let baseline = "";
+			if (on("gates") && on("rollback")) {
+				const cp = await checkpoint(sandboxExec, ctx.cwd, "pi-micro: baseline, before any change");
+				log("checkpoint", { sha: cp.sha, note: cp.note, baseline: true });
+				if (cp.sha) lastSha = cp.sha;
+				if (cp.note.startsWith("checkpoint")) baseline = `\nGit baseline ${cp.note.replace(/^checkpoint /, "")}.`;
+			}
 			const now = phase();
 			return {
 				content: [
@@ -471,12 +619,101 @@ export default function piMicro(pi: ExtensionAPI) {
 						type: "text",
 						text:
 							`Brief ${draft.by === "user" ? "confirmed by the user" : "recorded (no user to confirm: your assumptions stand)"}.` +
+							(draft.decisions?.length ? `\nDECIDED BY THE USER:\n${draft.decisions.map((d) => `- ${d}`).join("\n")}` : "") +
 							(r ? `\nCHECK now: ${r.ok ? "passing" : `FAILING (exit ${r.code})\n${r.tail}`}` : "") +
+							baseline +
 							(now ? `\nNEXT: ${phaseLine(now, state, facts(), ctx.hasUI)}` : ""),
 					},
 				],
 				details: { confirmed: true },
 			};
+		},
+	});
+
+	pi.registerTool({
+		name: "ask",
+		label: "Ask",
+		description:
+			`Before the brief, ask the user ONE question about one open slot (${SLOTS.map((s) => `${s}: ${SLOT_HINT[s]}`).join("; ")}). ` +
+			"Give 2-4 short concrete options; the user picks one, lets you decide, or types their own. Only ask what changes what you build.",
+		promptSnippet: "ask: one multiple-choice question to the user, before the brief",
+		parameters: Type.Object({
+			slot: StringEnum(SLOTS, { description: "The open point this question settles" }),
+			question: Type.String({ description: "One plain question, at most 30 words" }),
+			options: Type.Array(Type.String(), { description: "2-4 short concrete choices" }),
+		}),
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			if (!ctx.hasUI) throw new Error("[pi-micro] Nobody can answer in this run: put the open point in the brief's assumptions and call brief.");
+			if (state.brief) throw new Error("[pi-micro] The brief is recorded already: questions come before it.");
+			const answers = state.answers ?? [];
+			const question = String(params.question ?? "").trim();
+			const options = (Array.isArray(params.options) ? params.options : []).map((o) => String(o).trim()).filter(Boolean);
+			const problem = askProblem(question, options, answers, String(params.slot));
+			if (problem) throw new Error(`[pi-micro] Not asked: ${problem}`);
+			const choice = await ctx.ui.select(question, [...options, ...ASK_EXTRA], { timeout: 600_000, signal });
+			const typed = choice === ASK_EXTRA[1] ? (await ctx.ui.input(question, "", { timeout: 600_000, signal }))?.trim() : undefined;
+			const answer = typed || (choice && choice !== ASK_EXTRA[1] ? choice : ASK_EXTRA[0]);
+			const slot = params.slot as Slot;
+			state = { ...state, answers: [...answers, { slot, question, answer }] };
+			persist();
+			log("ask", { slot, n: state.answers?.length ?? 0, decide: answer === ASK_EXTRA[0] });
+			const open = openSlots(state.answers ?? []);
+			const full = !open.length || (state.answers?.length ?? 0) >= MAX_ASKS;
+			return {
+				content: [
+					{
+						type: "text",
+						text:
+							`Answer (${slot}): ${answer}.` +
+							(answer === ASK_EXTRA[0] ? " Take the simplest option and write it in the brief's assumptions." : "") +
+							(full
+								? " Every open point is settled: call brief now."
+								: ` Still open: ${open.map((s) => `${s} (${SLOT_HINT[s]})`).join("; ")}. Ask about one only if it changes the result; otherwise call brief.`),
+					},
+				],
+				details: { slot, answer },
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "scout",
+		label: "Scout",
+		description:
+			"Find out where or how something is done in this project, answered in a separate fresh context: a question plus 1-5 identifiers or exact strings to search for. " +
+			"Returns a short answer with file:line references, not the raw search.",
+		promptSnippet: "scout: where/how is X done? (answered in a fresh context, with file:line)",
+		parameters: Type.Object({
+			question: Type.String({ description: "What you want to know, one sentence" }),
+			terms: Type.Union([Type.Array(Type.String()), Type.String()], { description: "1-5 identifiers or exact strings to search for" }),
+		}),
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const question = String(params.question ?? "").trim();
+			const terms = (Array.isArray(params.terms) ? params.terms.map(String) : String(params.terms ?? "").split(/[,\n]/)).map((t) => t.trim()).filter(Boolean);
+			const problem = scoutProblem(question, terms);
+			if (problem) throw new Error(`[pi-micro] Scout not sent: ${problem}`);
+			const hits = await searchHits(sandboxExec, ctx.cwd, terms);
+			if (!hits) return { content: [{ type: "text", text: `No hits for ${terms.join(", ")}. Search for other names (read a likely file, or ls).` }], details: { hits: 0 } };
+			const n = hits.split("\n").length;
+			let answer = "";
+			if (ctx.model) {
+				try {
+					const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
+					if (auth.ok) {
+						const res = await complete(
+							ctx.model,
+							{ messages: [{ role: "user", content: [{ type: "text", text: scoutPrompt(question, hits) }], timestamp: Date.now() }] },
+							{ apiKey: auth.apiKey, headers: auth.headers, maxTokens: 1500, signal },
+						);
+						answer = textOf(res.content).trim();
+					}
+				} catch (e) {
+					log("scout_failed", { error: String(e).slice(0, 200) });
+				}
+			}
+			log("scout", { terms: terms.length, hits: n, answered: !!answer });
+			const text = answer ? `${answer}\n(scout: answered in a fresh context from ${n} search hits)` : `(scout: no answer, the search hits as found)\n${hits.slice(0, 3000)}`;
+			return { content: [{ type: "text", text }], details: { hits: n } };
 		},
 	});
 
@@ -526,6 +763,19 @@ export default function piMicro(pi: ExtensionAPI) {
 		let messages = event.messages as unknown as Msg[];
 
 		if (on("aging")) ageToolResults(messages, cfg.agingKeep);
+		// The clarification was a side conversation: once the brief holds its answers, the turns go.
+		if (state.brief && on("ask")) messages = dropAsks(messages);
+		// After a rollback the failed attempts leave the view: it restarts from the agenda summary.
+		if (resetView) {
+			resetView = false;
+			const index = cutForBudget(messages, () => 1, 1);
+			if (index > 0 && index > (cut?.index ?? 0)) {
+				cut = makeCut(messages, index, buildSummary(state, gates.fileOps(), ""));
+				workAfterCut = 0;
+				log("virtual_cut", { reason: "rollback", firstKept: index });
+			}
+		}
+		if (cut && !(on("compact") && ctx.model?.contextWindow)) messages = applyCut(messages, cut);
 
 		// Sizes as the server counts them. budget = window minus the reply reserve; the fixed part
 		// (system prompt + tools) is subtracted, so thresholds apply to what a cut can change.
@@ -592,10 +842,13 @@ export default function piMicro(pi: ExtensionAPI) {
 	// Thinking is capped where it happens: llama.cpp ends the reasoning block after this many
 	// tokens (per-request `thinking_budget_tokens`). Only local OpenAI-style servers get it.
 	// The phase also decides which tools the model is shown.
+	// Headless PLAN/TEST/BUILD calls must end in a tool call: llama.cpp enforces it with a grammar.
 	pi.on("before_provider_request", async (event, ctx) => {
 		const capped = on("watchdog") ? withThinkingCap(ctx.model, event.payload) : undefined;
-		const payload = capped ?? event.payload;
-		return filterTools(payload, phase()) ?? capped;
+		const filtered = filterTools(capped ?? event.payload, phase());
+		const payload = filtered ?? capped ?? event.payload;
+		const forced = on("grammar") && idleCalls < FORCE_IDLE_CAP ? requireToolCall(ctx.model, payload, phase(), ctx.hasUI) : undefined;
+		return forced ?? filtered ?? capped;
 	});
 
 	pi.on("message_start", async (event) => {
@@ -750,7 +1003,40 @@ export default function piMicro(pi: ExtensionAPI) {
 			}
 		}
 		gates.recordCall(event.toolName, input);
+		if (on("syntax") && event.toolName === "edit") {
+			const file = workspaceFile(ctx.cwd, gates.abs(input.path));
+			if (file && parserFor(file)) preEdit.set(event.toolCallId, readFileSync(file, "utf8"));
+		}
 	});
+
+	/**
+	 * Syntax gate: parse a code file right after an edit or write. An edit that breaks a file that parsed
+	 * before is undone (the result says so, as an error); a write that does not parse is reported, since
+	 * big files are written in pieces. Returns a replacement result, a note to add, or nothing.
+	 */
+	async function syntaxGate(event: { toolName: string; toolCallId: string; isError: boolean; input: unknown }, cwd: string): Promise<{ undone?: string; note?: string }> {
+		const snapshot = preEdit.get(event.toolCallId);
+		preEdit.delete(event.toolCallId);
+		if (!on("syntax") || event.isError || (event.toolName !== "edit" && event.toolName !== "write")) return {};
+		const path = String((event.input as Record<string, unknown>).path ?? "");
+		const file = workspaceFile(cwd, gates.abs(path));
+		if (!file || !parserFor(file)) return {};
+		const err = await syntaxError(sandboxExec, cwd, file);
+		if (!err) return {};
+		if (event.toolName === "edit" && snapshot !== undefined) {
+			const after = readFileSync(file, "utf8");
+			writeFileSync(file, snapshot);
+			if (!(await syntaxError(sandboxExec, cwd, file))) {
+				log("syntax_undo", { path });
+				return { undone: `[pi-micro syntax] Edit undone: it broke ${path}, which parsed before, so the file is as it was.\n${err}\nRedo the edit so that the file still parses.` };
+			}
+			writeFileSync(file, after); // it was broken before too: this edit may be part of the fix
+		}
+		log("syntax_error", { path, tool: event.toolName });
+		return {
+			note: `[pi-micro syntax] ${path} does not parse:\n${err}\n${event.toolName === "write" ? "Writing it in pieces? Add the rest next. Otherwise fix this first." : "Fix this first."}`,
+		};
+	}
 
 	pi.on("tool_result", async (event, ctx) => {
 		stalls = 0;
@@ -758,16 +1044,22 @@ export default function piMicro(pi: ExtensionAPI) {
 		const text = textOf(event.content);
 		const input = event.input as Record<string, unknown>;
 		const before = phase();
-		if (gates.onResult(event.toolName, input, event.isError, text)) changedSinceNudge = true;
+		const changed = gates.onResult(event.toolName, input, event.isError, text);
+		if (changed) changedSinceNudge = true;
+		idleCalls = changed ? 0 : idleCalls + 1;
 		if (event.toolName === "bash" && gates.errorStreak >= 2) {
 			state = addFailed(state, `\`${String(input.command ?? "").slice(0, 90)}\` -> ${text.trim().split("\n").pop()?.slice(0, 60) ?? "error"}`);
 		}
-		if (!on("gates") || !gates.dirty || !state.brief?.check || !before || before === "understand" || before === "plan") return;
+		const syntax = await syntaxGate(event, ctx.cwd);
+		if (syntax.undone) return { content: [{ type: "text", text: syntax.undone }], isError: true };
+		const extra = syntax.note ? [{ type: "text", text: `\n${syntax.note}` }] : [];
+		const withExtra = () => (extra.length ? ({ content: [...(event.content as never[]), ...extra] } as never) : undefined);
+		if (!on("gates") || !gates.dirty || !state.brief?.check || !before || before === "understand" || before === "plan") return withExtra();
 		const paths = event.toolName === "bash" ? writeTargets(String(input.command ?? "")) : [String(input.path ?? "")];
 		if (paths.some((p) => isTestPath(p, state.brief?.check))) gates.stepTests = true;
 		// The change is measured right away: its result is part of what the model sees for this call.
 		const r = await runCheck(ctx.cwd, "changed");
-		if (!r) return;
+		if (!r) return withExtra();
 		let note: string;
 		if (r.ok && before === "build") {
 			const { task } = activePath(state);
@@ -783,11 +1075,18 @@ export default function piMicro(pi: ExtensionAPI) {
 					? "CHECK passing, so your test does not fail yet. If this step already works, close it with agenda op=done; otherwise make the test check what this step adds."
 					: "CHECK passing.";
 		} else {
-			if (before === "build") redStreak++;
+			let rolled = "";
+			if (before === "build") {
+				redStreak++;
+				const sig = failureSignature(r.tail);
+				sameFail = sig === lastSig ? sameFail + 1 : 1;
+				lastSig = sig;
+				if (on("rollback") && lastSha && (sameFail >= SAME_FAIL || redStreak >= RED_LIMIT)) rolled = await rollback(ctx.cwd, r);
+			}
 			const after = phase();
-			note = `CHECK FAILING (exit ${r.code}):\n${r.tail}${after && after !== before ? `\nNEXT: ${phaseLine(after, state, facts(), ctx.hasUI)}` : ""}`;
+			note = rolled || `CHECK FAILING (exit ${r.code}):\n${r.tail}${after && after !== before ? `\nNEXT: ${phaseLine(after, state, facts(), ctx.hasUI)}` : ""}`;
 		}
-		return { content: [...(event.content as never[]), { type: "text", text: `\n[pi-micro] ${note}` }] as never };
+		return { content: [...(event.content as never[]), ...extra, { type: "text", text: `\n[pi-micro] ${note}` }] as never };
 	});
 
 	// ---------------------------------------------------------------- turn / run end
@@ -860,6 +1159,7 @@ export default function piMicro(pi: ExtensionAPI) {
 	}
 
 	pi.on("agent_end", async (_event, ctx) => {
+		writeResult();
 		if (resumeWith) {
 			const content = resumeWith;
 			resumeWith = "";

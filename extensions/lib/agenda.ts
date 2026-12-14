@@ -3,7 +3,7 @@
  * so the whole state can be persisted as one session entry and rebuilt on resume.
  */
 
-import type { Brief } from "./brief.ts";
+import { type Answer, type Brief, SLOTS } from "./brief.ts";
 
 export type Status = "todo" | "doing" | "done" | "blocked";
 
@@ -25,6 +25,8 @@ export interface MicroState {
 	failed: string[];
 	/** The agreed understanding of the goal; nothing changes before it exists. */
 	brief?: Brief;
+	/** The user's answers to clarification questions (ask), before the brief. */
+	answers?: Answer[];
 }
 
 export interface AgendaOp {
@@ -62,7 +64,7 @@ export function clip(text: string, max: number): string {
 }
 
 export function setGoal(s: MicroState, text: string): MicroState {
-	const { brief: _old, ...rest } = s; // a new goal needs a new brief
+	const { brief: _old, answers: _asked, ...rest } = s; // a new goal needs a new brief
 	return { ...rest, goal: text.trim().slice(0, GOAL_MAX) };
 }
 
@@ -302,7 +304,15 @@ export function restoreState(data: unknown): MicroState {
 						assumptions: Array.isArray(d.brief.assumptions) ? d.brief.assumptions.map(String) : [],
 						check: typeof d.brief.check === "string" ? d.brief.check : "",
 						by: d.brief.by === "user" ? "user" : "headless",
+						...(Array.isArray(d.brief.decisions) ? { decisions: d.brief.decisions.map(String) } : {}),
 					} as Brief,
+				}
+			: {}),
+		...(Array.isArray(d.answers)
+			? {
+					answers: d.answers
+						.filter((a) => a && (SLOTS as readonly string[]).includes(String(a.slot)))
+						.map((a) => ({ slot: a.slot, question: String(a.question ?? ""), answer: String(a.answer ?? "") }) as Answer),
 				}
 			: {}),
 	};

@@ -11,6 +11,8 @@ export interface Brief {
 	summary: string;
 	criteria: string[];
 	assumptions: string[];
+	/** What the user chose in the clarification dialogs (ask), one line each: the spec, not the chat. */
+	decisions?: string[];
 	/** The one shell command that proves the work (the harness runs it; exit 0 = passing). */
 	check: string;
 	by: "user" | "headless";
@@ -21,6 +23,53 @@ export const REPLY_WORDS = 100;
 export const CONFIRM = ["Yes, that's what I want: start", "No, let me correct it"] as const;
 export const MAX_CRITERIA = 12;
 const CRITERION_WORDS = 40;
+
+/**
+ * Clarification as a slot-filling form instead of a chat. Each open point belongs to one slot; each ask is
+ * one question with 2-4 options, so a weak model cannot ramble and the user only clicks. The form is full
+ * when every slot has an answer or MAX_ASKS were asked; the answers become the brief's decisions and the
+ * question-and-answer turns are dropped from the model's view once the brief stands.
+ */
+export const SLOTS = ["interface", "behaviour", "errors", "constraints", "done_when"] as const;
+export type Slot = (typeof SLOTS)[number];
+export const SLOT_HINT: Record<Slot, string> = {
+	interface: "how it is used: CLI, library, API, file formats",
+	behaviour: "what it does in the main case",
+	errors: "what happens on bad input or failure",
+	constraints: "language, dependencies, files it may touch",
+	done_when: "what proves it works",
+};
+export const MAX_ASKS = 5;
+export const ASK_EXTRA = ["You decide", "Other (I'll type it)"] as const;
+const QUESTION_WORDS = 30;
+
+export interface Answer {
+	slot: Slot;
+	question: string;
+	answer: string;
+}
+
+export function askProblem(question: string, options: string[], answers: Answer[], slot: string): string | null {
+	if (!(SLOTS as readonly string[]).includes(slot)) return `slot must be one of: ${SLOTS.join(", ")}.`;
+	if (answers.length >= MAX_ASKS) return `${MAX_ASKS} questions were asked already: call brief now.`;
+	const done = answers.find((a) => a.slot === slot);
+	if (done) return `slot ${slot} is answered already («${done.answer}»). Ask about an open slot, or call brief.`;
+	const n = wordCount(question);
+	if (n < 3 || n > QUESTION_WORDS) return `question: one plain question in at most ${QUESTION_WORDS} words.`;
+	if ((question.match(/\?/g) ?? []).length > 1) return "question: ONE question per ask; ask the next one in its own call.";
+	if (options.length < 2 || options.length > 4) return "options: 2-4 short concrete choices (the user also gets 'You decide' and 'Other').";
+	if (options.some((o) => wordCount(o) > 12)) return "options: each option at most 12 words.";
+	return null;
+}
+
+/** One line per answer for the brief. */
+export function decisionLines(answers: Answer[]): string[] {
+	return answers.map((a) => `${a.slot}: ${a.question} -> ${a.answer}`);
+}
+
+export function openSlots(answers: Answer[]): Slot[] {
+	return SLOTS.filter((s) => !answers.some((a) => a.slot === s));
+}
 
 export function wordCount(text: string): number {
 	return (text.match(/\S+/g) ?? []).length;
@@ -52,6 +101,7 @@ export function renderBrief(b: Brief): string {
 		`UNDERSTANDING${b.by === "user" ? " (confirmed by the user)" : " (no user to confirm: headless run)"}: ${b.summary}`,
 		"ACCEPTANCE CRITERIA:",
 		...b.criteria.map((c, i) => `C${i + 1}. ${c}`),
+		...(b.decisions?.length ? ["DECIDED BY THE USER:", ...b.decisions.map((d) => `- ${d}`)] : []),
 		`CHECK: \`${b.check}\` (exit code 0 = the work is proven)`,
 		...(b.assumptions.length ? ["ASSUMPTIONS:", ...b.assumptions.map((a) => `- ${a}`)] : []),
 	].join("\n");

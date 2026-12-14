@@ -60,6 +60,7 @@ export async function harness(
 	const saved = { ...process.env };
 	Object.assign(process.env, {
 		PI_MICRO_COMPACT_NOTES: "0",
+		PI_MICRO_MUTANTS: "0",
 		PI_MICRO_SEED: "test",
 		PI_MICRO_LOG_DIR: logDir,
 		PI_MICRO_KNOWLEDGE_DIR: mkdtempSync(join(tmpdir(), "pim-know-")),

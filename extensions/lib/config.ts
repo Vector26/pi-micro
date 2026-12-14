@@ -3,7 +3,7 @@
  * parameters: short thinking, few full tool outputs, early compaction.
  */
 
-export const LAYERS = ["anchor", "watchdog", "aging", "compact", "gates", "knowledge"] as const;
+export const LAYERS = ["anchor", "watchdog", "aging", "compact", "gates", "knowledge", "grammar", "syntax", "rollback", "mutants", "ask", "scout"] as const;
 export type Layer = (typeof LAYERS)[number];
 
 export interface MicroConfig {
@@ -21,6 +21,10 @@ export interface MicroConfig {
 	compactNotes: boolean;
 	/** JSONL event log directory ("" = no log). */
 	logDir: string;
+	/** Mutants tried at REVIEW to test the tests (0 = none). */
+	mutants: number;
+	/** Where to write the run's outcome as JSON for pi-micro-best ("" = nowhere). */
+	resultFile: string;
 }
 
 function num(env: NodeJS.ProcessEnv, key: string, fallback: number): number {
@@ -42,5 +46,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): MicroConfig {
 		compactAtMilestone: num(env, "PI_MICRO_COMPACT_AT_MILESTONE", 0.4),
 		compactNotes: env.PI_MICRO_COMPACT_NOTES !== "0",
 		logDir: env.PI_MICRO_LOG_DIR ?? "",
+		mutants: Math.max(0, Math.floor(num(env, "PI_MICRO_MUTANTS", 5))),
+		resultFile: env.PI_MICRO_RESULT_FILE ?? "",
 	};
 }

@@ -50,13 +50,13 @@ test("full path (headless): understand, plan, test first, build, the harness clo
 
 	assert.match(views[0], /GOAL: «Create tool\.py.*» · UNDERSTAND: nobody can answer questions in this run/);
 	assert.match(views[1], /\[pi-micro gate\] Nothing can change yet\. UNDERSTAND/);
-	assert.match(views[2], /Brief recorded[\s\S]*CHECK now: FAILING \(exit 5\)\nno tests ran[\s\S]*NEXT: PLAN: call agenda op=plan/);
+	assert.match(views[2], /Brief recorded[\s\S]*CHECK now: FAILING \(exit 5\)\nno tests ran in 0.01s\nGit baseline [0-9a-f]{7,} saved \(a new git repository holds them\)\.[\s\S]*NEXT: PLAN: call agenda op=plan/);
 	assert.match(views[3], /NEXT: STEP 1\/2 «MVP: tool\.py prints 1» · TEST: write a test that fails until this step works/, "object plan items are accepted");
 	assert.match(views[4], /\[pi-micro gate\] Not changed: tool\.py is code, and this step has no failing test yet/);
 	assert.match(views[5], /\[pi-micro\] CHECK FAILING \(exit 1\):\nFAILED tests\/test_tool\.py[\s\S]*NEXT: STEP 1\/2 .* · BUILD: make the check pass/);
 	assert.match(
 		views[6],
-		/CHECK passing\. Step 1 «MVP: tool\.py prints 1» is done \(closed by the harness\)\. Git checkpoint [0-9a-f]{7,} saved \(a new git repository holds them\)\.\nNEXT: STEP 2\/2 «add --twice» · TEST/,
+		/CHECK passing\. Step 1 «MVP: tool\.py prints 1» is done \(closed by the harness\)\. Git checkpoint [0-9a-f]{7,} saved\.\nNEXT: STEP 2\/2 «add --twice» · TEST/,
 	);
 	assert.match(views[7], /Not closed: TEST comes first/);
 	assert.match(views[8], /CHECK FAILING \(exit 1\)[\s\S]*1 failed, 1 passed[\s\S]*BUILD/);
@@ -66,8 +66,9 @@ test("full path (headless): understand, plan, test first, build, the harness clo
 	assert.equal(checks.length, 5, "once at the brief, then once per change");
 	// Each green step is a commit on refs/pi-micro/checkpoints; the user's HEAD and index are untouched.
 	const log = spawnSync("git", ["log", "--format=%s", "refs/pi-micro/checkpoints"], { cwd, encoding: "utf8" }).stdout.trim().split("\n");
-	assert.equal(log.length, 2);
+	assert.equal(log.length, 3, "the baseline, then one per green step");
 	assert.match(log[0], /^pi-micro: step 2 «add --twice», check passing/);
+	assert.match(log[2], /^pi-micro: baseline, before any change/);
 	assert.notEqual(spawnSync("git", ["rev-parse", "-q", "--verify", "HEAD"], { cwd }).status, 0, "no commit on the user's branch");
 	assert.match(views[9], /LESSON: <it>/, "the review asks for a lesson for later sessions");
 	assert.ok(readFileSync(join(cwd, "tool.py"), "utf8").includes("twice"));
@@ -187,7 +188,7 @@ test("understand first (UI): questions are capped at 3, the user corrects the br
 	await session.prompt("tasks.json in the current folder; you decide the rest");
 	await until(() => faux.getPendingResponseCount() === 0);
 	await session.agent.waitForIdle();
-	assert.match(views[1], /\[pi-micro gate\] Nothing can change yet\. UNDERSTAND: unclear what to build\? Ask at most 3 numbered questions/);
+	assert.match(views[1], /\[pi-micro gate\] Nothing can change yet\. UNDERSTAND: unclear what to build\? Call ask: one question with 2-4 short options/);
 	assert.match(views[2], /total/, "read-only commands run before the brief");
 	assert.match(views[3], /\[pi-micro\] At most 3 questions/);
 	assert.match(views[5], /did not confirm the brief\. Their correction: «ids must never be reused»/);

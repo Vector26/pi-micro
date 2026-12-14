@@ -64,3 +64,39 @@ export async function listCheckpoints(exec: Exec, ws: string): Promise<string> {
 	const text = r.stdout.toString("utf8").trim();
 	return r.code === 0 && text ? `${text}\nGo back to one: git restore --source=<sha> -- .` : "No checkpoints yet.";
 }
+
+/**
+ * Files that differ from checkpoint `sha` in the working tree, as [status, path] with status A (new since),
+ * M (changed) or D (deleted). Built in a private index, like a checkpoint: the user's index is never touched.
+ */
+export async function changedSince(exec: Exec, ws: string, sha: string): Promise<[string, string][] | null> {
+	const script = `set -e
+idx="/tmp/pi-micro-index-$$"
+GIT_INDEX_FILE="$idx" git add -A
+GIT_INDEX_FILE="$idx" git diff --cached --no-renames --name-status "$1"
+rm -f "$idx"`;
+	const r = await exec(["bash", "-c", script, "changed", sha], ws, { timeoutMs: 60_000 });
+	if (r.code !== 0) return null;
+	return r.stdout
+		.toString("utf8")
+		.split("\n")
+		.map((l) => l.split("\t"))
+		.filter((p): p is [string, string] => p.length === 2 && /^[AMD]$/.test(p[0]))
+		.map(([s, p]) => [s, p]);
+}
+
+/**
+ * Puts `files` back as they are in checkpoint `sha`: changed and deleted ones get the checkpoint's text,
+ * new ones are removed. Reads blobs with `git show`, so the user's index and HEAD stay untouched.
+ */
+export async function restoreFiles(exec: Exec, ws: string, sha: string, files: [string, string][]): Promise<boolean> {
+	if (!files.length) return true;
+	const script = `set -e
+sha="$1"; shift
+while [ $# -gt 0 ]; do
+  st="$1"; p="$2"; shift 2
+  if [ "$st" = A ]; then rm -f -- "$p"; else mkdir -p -- "$(dirname -- "$p")"; git show "$sha:$p" > "$p"; fi
+done`;
+	const r = await exec(["bash", "-c", script, "restore", sha, ...files.flat()], ws, { timeoutMs: 60_000 });
+	return r.code === 0;
+}
