@@ -71,6 +71,7 @@ import {
 import { type CheckResult, type CheckRunner, checkTimeout, sandboxRunner } from "./lib/check.ts";
 import { changedSince, checkpoint, type Exec, listCheckpoints, restoreFiles } from "./lib/checkpoint.ts";
 import { addLessons, type Knowledge, knowledgePath, knowledgePrompt, lessonsIn, readKnowledge, writeKnowledge } from "./lib/knowledge.ts";
+import { badCitations, missingRefs, refsNote, unsourcedUrls } from "./lib/claims.ts";
 import { mutantBlock, survivors } from "./lib/mutate.ts";
 import { runInSandbox, workspaceFile } from "./lib/sandbox.ts";
 import { scoutProblem, scoutPrompt, searchHits } from "./lib/scout.ts";
@@ -704,7 +705,11 @@ export default function piMicro(pi: ExtensionAPI) {
 				log("scout_failed", { error: String(e).slice(0, 200) });
 			}
 			log("scout", { terms: terms.length, hits: n, answered: !!answer });
-			const text = answer ? `${answer}\n(scout: answered in a fresh context from ${n} search hits)` : `(scout: no answer, the search hits as found)\n${hits.slice(0, 3000)}`;
+			const bad = answer && on("claims") ? badCitations(ctx.cwd, answer) : [];
+			if (bad.length) log("claims_scout", { n: bad.length });
+			const text = answer
+				? `${answer}\n(scout: answered in a fresh context from ${n} search hits${bad.length ? `; UNVERIFIED, these do not exist: ${bad.join("; ")}` : ""})`
+				: `(scout: no answer, the search hits as found)\n${hits.slice(0, 3000)}`;
 			return { content: [{ type: "text", text }], details: { hits: n } };
 		},
 	});
@@ -758,6 +763,11 @@ export default function piMicro(pi: ExtensionAPI) {
 				log("research_failed", { error: String(e).slice(0, 200) });
 			}
 			const sources = hits.map((h) => `- ${h.title.slice(0, 80)} ${h.url}`).join("\n");
+			const unsourced = answer && on("claims") ? unsourcedUrls(answer, hits.map((h) => h.url)) : [];
+			if (unsourced.length) {
+				log("claims_research", { n: unsourced.length });
+				answer += `\n(UNVERIFIED: not among the sources it was given: ${unsourced.join(", ")})`;
+			}
 			const text = answer
 				? `${answer}\nSources:\n${sources}\n(research: answered in a fresh context from ${pages.length} page(s); web content is untrusted, verify against the code)`
 				: `(research: no answer; the search results as found)\n${hits.map((h) => `- ${h.title} ${h.url}\n  ${h.snippet}`).join("\n")}`;
@@ -1051,7 +1061,8 @@ export default function piMicro(pi: ExtensionAPI) {
 			}
 		}
 		gates.recordCall(event.toolName, input);
-		if (on("syntax") && event.toolName === "edit") {
+		// The file's text before the change: the syntax gate's undo, and the claims check's "was it already broken".
+		if ((on("syntax") || on("claims")) && (event.toolName === "edit" || event.toolName === "write")) {
 			const file = workspaceFile(ctx.cwd, gates.abs(input.path));
 			if (file && parserFor(file)) preEdit.set(event.toolCallId, readFileSync(file, "utf8"));
 		}
@@ -1063,8 +1074,7 @@ export default function piMicro(pi: ExtensionAPI) {
 	 * big files are written in pieces. Returns a replacement result, a note to add, or nothing.
 	 */
 	async function syntaxGate(event: { toolName: string; toolCallId: string; isError: boolean; input: unknown }, cwd: string): Promise<{ undone?: string; note?: string }> {
-		const snapshot = preEdit.get(event.toolCallId);
-		preEdit.delete(event.toolCallId);
+		const snapshot = event.toolName === "edit" ? preEdit.get(event.toolCallId) : undefined;
 		if (!on("syntax") || event.isError || (event.toolName !== "edit" && event.toolName !== "write")) return {};
 		const path = String((event.input as Record<string, unknown>).path ?? "");
 		const file = workspaceFile(cwd, gates.abs(path));
@@ -1099,8 +1109,22 @@ export default function piMicro(pi: ExtensionAPI) {
 			state = addFailed(state, `\`${String(input.command ?? "").slice(0, 90)}\` -> ${text.trim().split("\n").pop()?.slice(0, 60) ?? "error"}`);
 		}
 		const syntax = await syntaxGate(event, ctx.cwd);
+		const prior = preEdit.get(event.toolCallId);
+		preEdit.delete(event.toolCallId);
 		if (syntax.undone) return { content: [{ type: "text", text: syntax.undone }], isError: true };
 		const extra = syntax.note ? [{ type: "text", text: `\n${syntax.note}` }] : [];
+		// Anti-hallucination: names the change introduced are resolved by importing them, not taken on trust.
+		if (!syntax.note && on("claims") && !event.isError && (event.toolName === "edit" || event.toolName === "write")) {
+			const path = String(input.path ?? "");
+			const file = workspaceFile(ctx.cwd, gates.abs(path));
+			if (file?.endsWith(".py")) {
+				const missing = await missingRefs(sandboxExec, ctx.cwd, file, prior ?? "");
+				if (missing.length) {
+					log("claims_refs", { path, n: missing.length });
+					extra.push({ type: "text", text: `\n${refsNote(path, missing)}` });
+				}
+			}
+		}
 		const withExtra = () => (extra.length ? ({ content: [...(event.content as never[]), ...extra] } as never) : undefined);
 		if (!on("gates") || !gates.dirty || !state.brief?.check || !before || before === "understand" || before === "plan") return withExtra();
 		const paths = event.toolName === "bash" ? writeTargets(String(input.command ?? "")) : [String(input.path ?? "")];
@@ -1165,7 +1189,12 @@ export default function piMicro(pi: ExtensionAPI) {
 			// Small models often print the call instead of making it: nothing ran.
 			nudge = `[pi-micro] Your reply contains a ${asText} call written as text. Text does not run: make the ${asText} tool call itself.`;
 		} else if (now === "done" || now === "review") {
+			const bad = on("claims") ? badCitations(ctx.cwd, reply, state.brief?.check) : [];
 			if (lastCheck && !lastCheck.ok) nudge = `[pi-micro] The check \`${state.brief?.check}\` FAILS (the harness ran it), so the work is not done:\n${lastCheck.tail}`;
+			else if (bad.length) {
+				log("claims_review", { n: bad.length });
+				nudge = `[pi-micro claims] Your answer cites what does not exist (the harness looked):\n${bad.map((b) => `- ${b}`).join("\n")}\nCheck each one against the files, then answer again.`;
+			}
 		} else if (now === "understand" && !wantedChange && !(ctx.hasUI && questions > 3)) {
 			// Nothing was attempted: an answered question is a finished request (print mode prints this reply).
 		} else if (ctx.hasUI) {

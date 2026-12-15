@@ -302,3 +302,64 @@ test("research is off in a headless run unless PI_MICRO_WEB=1", async (t) => {
 	await session.agent.waitForIdle();
 	assert.match(views[1], /Web research is off in this run/);
 });
+
+// ------------------------------------------------------------------ claims (anti-hallucination)
+
+test("claims: names a change introduces are imported in the sandbox; missing ones come back with close matches; old problems are not blamed", async (t) => {
+	const { session, faux, cwd, events } = await harness(t, { env: { PI_MICRO_OFF: "gates" } });
+	writeFileSync(join(cwd, "old.py"), "import nosuchmodule_xyz\n\ndef f():\n    return 1\n");
+	const { views, step } = recorder();
+	faux.setResponses([
+		step(() => call("write", { path: "new.py", content: "import os\nfrom json import dumpz\n\ndef g(p):\n    return os.path.joinx(p, 'a')\n" })),
+		step(() => call("read", { path: "old.py" })),
+		step(() => call("edit", { path: "old.py", edits: [{ oldText: "return 1", newText: "return 2" }] })),
+		step(() => say("done")),
+	]);
+	await session.prompt("Write new.py and adjust old.py please");
+	await session.agent.waitForIdle();
+	assert.match(views[1], /\[pi-micro claims\] new\.py uses names that do not exist/);
+	assert.match(views[1], /line 2: from json import dumpz: json has no dumpz \(did you mean dump or dumps\?\)/);
+	assert.match(views[1], /line 5: os\.path\.joinx: posixpath has no joinx \(did you mean join\?\)/);
+	assert.doesNotMatch(views[3], /pi-micro claims/, "the module that was already missing is not blamed on this edit");
+	assert.equal(events().filter((e) => e.event === "claims_refs").length, 1);
+});
+
+test("claims: citations that do not exist are found; URLs outside the sources are found", async () => {
+	const { badCitations, unsourcedUrls } = await import("../extensions/lib/claims.ts");
+	const ws = mkdtempSync(join(tmpdir(), "pim-cite-"));
+	mkdirSync(join(ws, "tests"));
+	writeFileSync(join(ws, "calc.py"), "def add(a, b):\n    return a + b\n");
+	writeFileSync(join(ws, "tests", "test_calc.py"), "def test_add():\n    assert True\n");
+	assert.deepEqual(badCitations(ws, "C1: calc.py:2, proven by tests/test_calc.py::test_add and test_add."), []);
+	assert.deepEqual(badCitations(ws, "C1: calc.py:40; tests/test_calc.py::test_sub; src/nothing.py; test_negative_numbers"), [
+		"calc.py:40 is past the end of the file (3 lines)",
+		"tests/test_calc.py has no test_sub",
+		"src/nothing.py does not exist",
+		"no test file contains test_sub",
+		"no test file contains test_negative_numbers",
+	]);
+	assert.deepEqual(badCitations(ws, "```\nmade_up.py:9 test_fake_thing\n```"), [], "code blocks are not claims");
+	assert.deepEqual(unsourcedUrls("see https://a.dev/x. and https://b.dev/y", ["https://a.dev/x"]), ["https://b.dev/y"]);
+});
+
+test("claims (headless): a REVIEW answer that cites a missing test or line is sent back once", async (t) => {
+	const { session, faux, cwd } = await harness(t, {
+		check: async (_c, dir) => (readFileSync(join(dir, "calc.py"), "utf8").includes("a + b") ? summarize(0, "1 passed", 1) : summarize(1, "assert add(1, 2) == 3\n1 failed", 1)),
+	});
+	mkdirSync(join(cwd, "tests"));
+	writeFileSync(join(cwd, "tests", "test_calc.py"), "from calc import add\ndef test_add(): assert add(1, 2) == 3\n");
+	writeFileSync(join(cwd, "calc.py"), "def add(a, b):\n    return a - b\n");
+	const { views, step } = recorder();
+	faux.setResponses([
+		step(() => call("brief", BRIEF)),
+		step(() => call("agenda", { op: "plan", items: ["fix add"] })),
+		step(() => call("read", { path: "calc.py" })),
+		step(() => call("edit", { path: "calc.py", edits: [{ oldText: "a - b", newText: "a + b" }] })),
+		step(() => say("C1: calc.py:12, proven by test_add_negative.")),
+		step(() => say("C1: calc.py:2, proven by tests/test_calc.py::test_add.")),
+	]);
+	await session.prompt("The test in tests/test_calc.py fails. Fix calc.py");
+	await session.agent.waitForIdle();
+	assert.match(views[5], /\[pi-micro claims\] Your answer cites what does not exist[\s\S]*calc\.py:12 is past the end[\s\S]*no test file contains test_add_negative/);
+	assert.equal(faux.getPendingResponseCount(), 0);
+});
