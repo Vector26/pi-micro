@@ -194,17 +194,26 @@ export function questionPrompt(q: TechQuestion, goal: string, simpler: boolean, 
 	);
 }
 
+/** Drafting marks a rewrite leaves on a line (seen live: "(8 words)" after every option, options in quotes). */
+const tidy = (l: string) =>
+	l
+		.replace(/\s*\((?:about |~)?\d+\s+words?\)\s*$/i, "")
+		.trim()
+		.replace(/^["“'«]+(.*?)["”'»]+$/, "$1")
+		.trim();
+
 export function parseQuestion(raw: string, n: number): PlainQuestion | null {
 	const lines = raw
 		.split("\n")
 		.map((l) => l.trim().replace(/^[-*]\s*/, "").replace(/\*\*/g, ""))
 		.filter(Boolean);
-	const question = lines.find((l) => /^q\s*[:.)-]/i.test(l))?.replace(/^q\s*[:.)-]\s*/i, "");
+	const q = lines.find((l) => /^q\s*[:.)-]/i.test(l))?.replace(/^q\s*[:.)-]\s*/i, "");
+	const question = q === undefined ? undefined : tidy(q);
 	const options: string[] = [];
 	for (let i = 1; i <= n; i++) {
 		const l = lines.find((x) => new RegExp(`^${i}\\s*[:.)-]`).test(x));
 		if (!l) return null;
-		options.push(l.replace(/^\d+\s*[:.)-]\s*/, ""));
+		options.push(tidy(l.replace(/^\d+\s*[:.)-]\s*/, "")));
 	}
 	if (!question || META.test([question, ...options].join(" ")) || options.some((o) => !o) || new Set(options).size !== n) return null;
 	return { question, options };
@@ -249,7 +258,7 @@ const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").tri
 
 /** echo: the user's own request, which a rewrite sometimes repeats as its opening (seen live). */
 export function parseText(raw: string, echo = ""): string | null {
-	let t = raw.trim().replace(/^["«“']+|["»”']+$/g, "").trim();
+	let t = tidy(raw.trim().replace(/^["«“']+|["»”']+$/g, "").trim());
 	const goal = norm(echo);
 	if (goal && norm(t).startsWith(goal)) {
 		const words = goal.split(" ").length;

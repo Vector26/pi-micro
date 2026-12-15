@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
-import { factsKept, JARGON_MAX, parseText, plainBrief, usageOf } from "../extensions/lib/plain.ts";
+import { factsKept, JARGON_MAX, parseQuestion, parseText, plainBrief, usageOf } from "../extensions/lib/plain.ts";
 import { call, fakeUI, harness, say, seen } from "./helpers.ts";
 
 test("plain rewrite: numbers keep their meaning (a 20% tip never becomes $20)", () => {
@@ -94,4 +94,13 @@ test("brief: criteria typed as one string with literal \\n between them are spli
 	await session.agent.waitForIdle();
 	assert.match(views[1], /Brief recorded/);
 	assert.doesNotMatch(views[1], /Brief not accepted/);
+});
+
+test("plain question: word counts and quotes a rewrite leaves are removed (seen live)", () => {
+	const raw = 'Q: "If you try to grab a number that is not on your list, what should happen?" (16 words)\n1. "Just do nothing and stay quiet." (6 words)\n2. Show a note saying it did not work. (8 words)';
+	assert.deepEqual(parseQuestion(raw, 2), {
+		question: "If you try to grab a number that is not on your list, what should happen?",
+		options: ["Just do nothing and stay quiet.", "Show a note saying it did not work."],
+	});
+	assert.equal(parseText("So, it keeps your list on paper. (7 words)"), "So, it keeps your list on paper.");
 });
