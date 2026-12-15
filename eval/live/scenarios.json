@@ -1,0 +1,24 @@
+[
+  {
+    "id": "shopping",
+    "request": "I want a small program to keep my shopping list on this computer.",
+    "persona": "You keep a shopping list. You want to type things like: python3 shop.py add milk / python3 shop.py list / python3 shop.py remove milk. list shows the items one per line, in the order you added them. Adding the same item twice keeps only one. Removing something that is not on the list just says: not on the list. The list must still be there tomorrow, so it is saved in a file next to the program.",
+    "hidden": "import json, os, shutil, subprocess, sys, tempfile\nimport pytest\nHERE = os.path.dirname(os.path.abspath(__file__))\n@pytest.fixture\ndef run(tmp_path):\n    shutil.copy(os.path.join(HERE, 'shop.py'), tmp_path)\n    def go(*a):\n        return subprocess.run([sys.executable, 'shop.py', *a], cwd=tmp_path, capture_output=True, text=True, timeout=20)\n    return go\ndef test_add_list_order(run):\n    run('add', 'milk'); run('add', 'bread')\n    assert run('list').stdout.split() == ['milk', 'bread']\ndef test_no_duplicates(run):\n    run('add', 'milk'); run('add', 'milk')\n    assert run('list').stdout.split() == ['milk']\ndef test_remove(run):\n    run('add', 'milk'); run('add', 'eggs'); run('remove', 'milk')\n    assert run('list').stdout.split() == ['eggs']\ndef test_remove_missing(run):\n    assert 'not on the list' in (run('remove', 'tea').stdout + run('remove', 'tea').stderr).lower()\ndef test_persists(run):\n    run('add', 'jam')\n    assert 'jam' in run('list').stdout\n"
+  },
+  {
+    "id": "bill",
+    "request": "Make me something that splits a restaurant bill between friends, with a tip.",
+    "persona": "You want to type: python3 split.py 120 4 15 (the bill, how many people, the tip in percent). The tip is optional; without it the tip is 15 percent. It prints exactly one line like: Each pays 34.50 (always two decimals). If the number of people is 0 or less it prints: need at least one person.",
+    "hidden": "import os, subprocess, sys\nHERE = os.path.dirname(os.path.abspath(__file__))\ndef run(*a):\n    r = subprocess.run([sys.executable, os.path.join(HERE, 'split.py'), *a], capture_output=True, text=True, timeout=20)\n    return (r.stdout + r.stderr).strip()\ndef test_basic():\n    assert 'Each pays 34.50' in run('120', '4', '15')\ndef test_default_tip():\n    assert 'Each pays 34.50' in run('120', '4')\ndef test_two_decimals():\n    assert 'Each pays 11.00' in run('30', '3', '10')\ndef test_no_people():\n    assert 'need at least one person' in run('50', '0').lower()\n"
+  },
+  {
+    "id": "age-bug",
+    "request": "My age calculator says I am 31 but I am 30. Can you fix it?",
+    "persona": "You were born on 20 November 1995. Today you are 30. On your birthday you turn a year older. Someone born on 29 February is a year older on 1 March in years without 29 February. You just want the right age; you use it by typing: python3 age.py 1995-11-20",
+    "seed": {
+      "age.py": "import sys\nfrom datetime import date\n\n\ndef age(birth, today):\n    return today.year - birth.year\n\n\nif __name__ == '__main__':\n    print(age(date.fromisoformat(sys.argv[1]), date.today()))\n",
+      "test_age.py": "from datetime import date\nfrom age import age\n\n\ndef test_after_birthday():\n    assert age(date(1990, 1, 1), date(2020, 6, 1)) == 30\n"
+    },
+    "hidden": "import os, sys\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\nfrom datetime import date\nfrom age import age\ndef test_before_birthday():\n    assert age(date(1995, 11, 20), date(2026, 6, 1)) == 30\ndef test_on_birthday():\n    assert age(date(1995, 11, 20), date(2026, 11, 20)) == 31\ndef test_after_birthday():\n    assert age(date(1990, 1, 1), date(2020, 6, 1)) == 30\ndef test_leap_day():\n    assert age(date(2000, 2, 29), date(2025, 2, 28)) == 24\n    assert age(date(2000, 2, 29), date(2025, 3, 1)) == 25\n"
+  }
+]
