@@ -178,6 +178,24 @@ used to make with something the harness measures or enforces.
 | 🔭 **scout** | "Where is X done?" with 1-5 search terms: the harness greps (sandboxed), then one model call that sees only the question and the hits answers in ≤80 words with `file:line`. | The main context gets three lines instead of a long hunt through search output. |
 | 🎲 **best-of-N** | `pi-micro-best -n 3` runs three full pi-micro candidates on copies of the project, runs **every candidate's code against every candidate's tests**, and applies only the winner: its own check passes, it passes the most suites, smallest change on a tie. | One rollout of a small model is a coin flip; code that passes independently written tests is far more likely right than code that passes its own. |
 
+### For people who do not program, and for honest answers
+
+With a UI and the `plain` layer on, the user never has to read code or technical terms. Everything the harness puts
+in front of them is measured by a deterministic jargon meter (code, file and function names, technical terms and
+abbreviations count) and rewritten until at most **5%** of its words are technical.
+
+| | What happens | Why |
+|---|---|---|
+| 💬 **side chat** | Each `ask` becomes a short side conversation: the question in everyday words, the user's answer (a choice, "you choose", or their own words), the model's technical reading of it, then a teach-back ("So, …") the user confirms. Up to 4 rounds until both sides agree; the build sees only the settled decision. | A weak model guesses when it is unsure; a person who does not program cannot answer a technical question. |
+| ✋ **one example** | Before the first brief the user is asked for one example of use in their own words ("I type … and it shows …"); the brief must match its names, commands and outputs. | Preference questions ("a website or typing?") never surfaced the exact use: live runs built working programs under made-up names. |
+| ⚠️ **unusual situations** | Up to 3 plain questions about what the request leaves open (the same thing twice, something missing, zero, wrong input); the answers become criteria with the user's exact wording for any message shown. | People know these answers but never volunteer them: every hidden test that failed in the live runs was one of them. |
+| 🗣️ **plain summary** | A final reply above 5% gets a plain-words version, with the commands to type copied as written. A rewrite that changes a number or its kind (a 20% tip told as "$20") or opens by repeating the request is redone. | The model's own report is written for an engineer. |
+| 🏁 **finish audit** | At REVIEW the harness reads the whole change since the baseline: empty function bodies, TODO/FIXME, `NotImplemented`, debug leftovers, silenced errors, skipped tests, removed assertions, deleted test files, steps given up. "I can't" and hedged answers are sent back once, or put to the user. | "Done" from a weak model often means "done except the hard part". |
+| 🔍 **claims** | Names a change introduces are imported in the sandbox (`json.dumpz` → "did you mean dump or dumps?"); citations in the final answer (`file:line`, test names, URLs) are checked to exist. A test written first may name project code that does not exist yet. | Hallucinated APIs and invented proof. |
+| 🗺️ **index** | A per-project code index (symbols, definitions, callers, tests; BM25, plus vectors when `PI_MICRO_EMBED_URL` is set) behind a `lookup` tool (search, def, refs, callers, tests); a bug report gets the likely files pinned at UNDERSTAND. | A small model lost in a large repository reads the wrong files. |
+| 🌐 **research** | `research` searches the web through `PI_MICRO_SEARCH_URL`, reads the top pages and answers with sources; https only, private addresses refused. A UI user allows it once per session; headless runs need `PI_MICRO_WEB=1`. | Current docs beat a small model's memory. |
+| 📍 **trace** | A failing check is read for its stack frames (Python, pytest, Java, JS, Go, Rust), innermost first, with the source line; a missing package, an unknown command or no network is named as the environment, not the code. | The model fixes where it fails instead of where it guesses. |
+
 ### One tool call, end to end
 
 ```mermaid
@@ -363,6 +381,21 @@ A claim that the harness makes the model matter less needs more than one model a
 model x variant matrix and the scorecard adds mean ± stdev over runs and **pass^k**, the projects that every run
 solved completely.
 
+Two more suites test with real people's situations, on the model already loaded:
+
+```bash
+eval/live/live.py run --name live1 --reps 2   # real interactive sessions (RPC); a simulated non-programmer answers every dialog
+eval/live/live.py report --name live1
+eval/bench/bench.py run --name real1 --reps 2 --variants plain,main,dev --tasks iceberg-4514,lang-1840
+```
+
+`eval/live` drives pi-micro in RPC mode with the same local model playing a person who has never programmed (a short
+persona: what they want and the exact words they expect to see). It answers each question, example and confirmation,
+reads the final message, and replies or says it is done. The result is graded by hidden tests in the sandbox, and
+every text shown to the person is measured for jargon. `eval/bench` replays real, already-fixed bugs from Apache
+projects (pyiceberg, Commons Lang) at their parent commit, with the fix's tests hidden (fail-to-pass and
+pass-to-pass), dependencies installed inside the workspace, and is resumable after a crash.
+
 `x1-redis` (opt-in) asks for a Redis-compatible server: RESP2 with pipelining, expiry, lists with BLPOP, hashes,
 MULTI/EXEC, pub/sub and append-only persistence, graded by 59 tests that start the server and talk to it over a socket.
 The seed is committed to git first (the "user's existing work"); grading copies the result plus the hidden tests to
@@ -377,7 +410,7 @@ turns, tokens and every harness event. `--notify` POSTs a one-line summary to `1
 |---|---|---|
 | `PI_MICRO_PROVIDER`, `PI_MICRO_MODEL` | `llama-gpu`, `gemma-4-26b-a4b` | Model (from `agent/models.json`) |
 | `PI_MICRO_THINKING` | `low` | Starting thinking level |
-| `PI_MICRO_OFF` | — | Layers to disable: anchor, watchdog, aging, compact, gates, knowledge, grammar, syntax, rollback, mutants, ask, scout (safety is not a layer) |
+| `PI_MICRO_OFF` | — | Layers to disable: anchor, watchdog, aging, compact, gates, knowledge, grammar, syntax, rollback, mutants, ask, scout, research, claims, index, plain, finish, trace (safety is not a layer) |
 | `PI_MICRO_MUTANTS` | `5` | Mutants tried at REVIEW (`0` = none) |
 | `PI_MICRO_RESULT_FILE` | — | Write the run's brief and last check here as JSON (used by `pi-micro-best`) |
 | `PI_MICRO_BEST_TIMEOUT` | `40` | Minutes per `pi-micro-best` candidate |
@@ -389,6 +422,10 @@ turns, tokens and every harness event. `--notify` POSTs a one-line summary to `1
 | `PI_MICRO_COMPACT_NOTES` | `1` | Ask the model for working notes during compaction (`0` = harness-only summary) |
 | `PI_MICRO_LOG_DIR` | `logs/` | JSONL event log |
 | `PI_MICRO_SNAPSHOT_DIR` / `_SNAPSHOT_MAX_MB` | `~/.local/state/pi-micro/snapshots` / `300` | Workspace archives |
+| `PI_MICRO_EMBED_URL`, `PI_MICRO_EMBED_MODEL` | — , `embed` | OpenAI-compatible embeddings endpoint for the code index (none = keyword search only) |
+| `PI_MICRO_INDEX_DIR` | `~/.local/state/pi-micro/index` | Code indexes, one per project |
+| `PI_MICRO_SEARCH_URL` | — | Web search endpoint for `research` |
+| `PI_MICRO_WEB` / `PI_MICRO_WEB_DENY` | — | `1` lets headless runs research; hosts never fetched |
 | `PI_MICRO_NODE` | — | Node ≥ 22.18 for `pi-micro-sandbox` and the tests |
 
 Tuned for small windows and slow decoding: every threshold is a fraction of the context window, compaction reserves
