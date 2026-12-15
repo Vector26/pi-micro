@@ -197,7 +197,8 @@ export function questionPrompt(q: TechQuestion, goal: string, simpler: boolean, 
 /** Drafting marks a rewrite leaves on a line (seen live: "(8 words)" after every option, options in quotes). */
 const tidy = (l: string) =>
 	l
-		.replace(/\s*\((?:about |~)?\d+\s+words?\)\s*$/i, "")
+		.replace(/\s*\((?:about |~)?\d+\s+words?\)/gi, "")
+		.replace(/\s*[-–—]\s*(?:OK|okay|✓|✔)\.?\s*$/i, "")
 		.trim()
 		.replace(/^["“'«]+(.*?)["”'»]+$/, "$1")
 		.trim();

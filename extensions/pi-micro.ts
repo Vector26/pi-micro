@@ -372,6 +372,9 @@ export default function piMicro(pi: ExtensionAPI) {
 				knowledge.check = command;
 				saveKnowledge();
 			}
+			// A passing check means the environment is good enough now (seen live: `pytest` was not found, then
+			// `python3 -m pytest` passed, and the user was still told a checker "is not set up").
+			if (lastCheck.ok) for (const p of [...openPoints]) if (p.startsWith("environment: ")) openPoints.delete(p);
 			log("check", { why, ok: lastCheck.ok, code: lastCheck.code, ms: lastCheck.ms });
 			writeResult();
 			return lastCheck;

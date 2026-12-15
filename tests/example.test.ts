@@ -1,6 +1,7 @@
 /** Live findings: the user's concrete example is asked before the plan; a plain rewrite keeps the numbers' meaning. */
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
@@ -107,6 +108,10 @@ test("plain question: word counts and quotes a rewrite leaves are removed (seen 
 		options: ["Just do nothing and stay quiet.", "Show a note saying it did not work."],
 	});
 	assert.equal(parseText("So, it keeps your list on paper. (7 words)"), "So, it keeps your list on paper.");
+	assert.deepEqual(parseQuestion('Q: When you say "each thing," what would you like to see? (12 words) - OK.\n1. Totals for groups, like food. (8 words) - OK.\n2. Every purchase. (2 words) - OK', 2), {
+		question: 'When you say "each thing," what would you like to see?',
+		options: ["Totals for groups, like food.", "Every purchase."],
+	});
 });
 
 test("done (UI, plain words): once the work is reviewed, every call tells the model its reader does not program", async (t) => {
@@ -144,4 +149,33 @@ test("plain summary: the measured test result is given to the rewrite, above the
 	const prompts: string[] = [];
 	await plainMessage(async (p) => (prompts.push(p), "Everything is finished and works."), "C1. `split.py:24` (test_split.py:4)", "split a bill", [], ["Every test of the work passes: it does what was agreed."]);
 	assert.match(prompts[0], /Measured by the computer, and true whatever the message seems to say:\n- Every test of the work passes/);
+});
+
+test("an environment problem the run got past (a check command not found, then a check that passes) is not reported as open", async (t) => {
+	const result = join(mkdtempSync(join(tmpdir(), "pim-env-")), "result.json");
+	const { session, faux, cwd } = await harness(t, {
+		env: { PI_MICRO_RESULT_FILE: result },
+		check: async (c, dir) =>
+			c.startsWith("pytest")
+				? summarize(127, "bash: line 1: pytest: command not found", 1)
+				: readFileSync(join(dir, "calc.py"), "utf8").includes("a + b")
+					? summarize(0, "1 passed", 1)
+					: summarize(1, "assert add(1, 2) == 3\n1 failed", 1),
+	});
+	mkdirSync(join(cwd, "tests"));
+	writeFileSync(join(cwd, "tests", "test_calc.py"), "from calc import add\ndef test_add(): assert add(1, 2) == 3\n");
+	writeFileSync(join(cwd, "calc.py"), "def add(a, b):\n    return a - b\n");
+	const brief = { summary: "Fix add in calc.py so that the failing test passes again.", criteria: ["add returns the sum", "the check passes"] };
+	faux.setResponses([
+		call("brief", { ...brief, check: "pytest -q" }),
+		call("brief", { ...brief, check: "python3 -m pytest -q" }),
+		call("agenda", { op: "plan", items: ["fix add"] }),
+		call("read", { path: "calc.py" }),
+		call("edit", { path: "calc.py", edits: [{ oldText: "a - b", newText: "a + b" }] }),
+		say("C1: calc.py:2, proven by tests/test_calc.py::test_add."),
+	]);
+	await session.prompt("The test in tests/test_calc.py fails. Fix calc.py");
+	await session.agent.waitForIdle();
+	const open: string[] = JSON.parse(readFileSync(result, "utf8")).open;
+	assert.deepEqual(open.filter((o) => o.startsWith("environment")), []);
 });
