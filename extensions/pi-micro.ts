@@ -17,7 +17,7 @@
  * the context hook (pin) or a tool result (check outcome), or queued while the turn is still running.
  */
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { basename, join, relative } from "node:path";
 import { complete, StringEnum, Type } from "@mariozechner/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { convertToLlm, estimateTokens, serializeConversation } from "@mariozechner/pi-coding-agent";
@@ -676,7 +676,7 @@ export default function piMicro(pi: ExtensionAPI) {
 					log("gate_block", { tool: "agenda", reason: "no test" });
 					throw new Error(
 						"[pi-micro gate] Not closed: TEST comes first. Write a test that fails until this step works; the harness closes the step when it passes. " +
-							'If an earlier step already made this work, close it with op=done and name the test that covers it in note, e.g. note="covered by test_add_twice"' +
+							'If an earlier step already made this work, close it with op=done and name the test that covers it (or its test file, changed in this work) in note, e.g. note="covered by test_add_twice"' +
 							(testNames(note).length ? " (no test file changed in this work defines the test your note names)" : "") +
 							". Only a step that truly cannot have a test is closed with op=block and the reason; a blocked step is reported to the user as not done.",
 					);
@@ -1412,16 +1412,24 @@ export default function piMicro(pi: ExtensionAPI) {
 		);
 	}
 
-	/** Tests a note names that a test file changed in this work defines: what closes a step an earlier step made work. */
+	/**
+	 * What closes a step an earlier step made work: test files changed in this work that the note names, or else the
+	 * tests the note names that such a file defines. Seen live (iceberg-4748): note="covered by tests/table/test_init.py"
+	 * was refused 3 times, a name being asked for, and the run ended with the step open.
+	 */
 	async function coveringTests(cwd: string, note: string): Promise<string[]> {
-		if (!baselineSha || !testNames(note).length) return [];
-		const changed = (await changedSince(sandboxExec, cwd, baselineSha)) ?? [];
-		const sources = changed
-			.filter(([status, p]) => status !== "D" && isTestPath(p, state.brief?.check))
-			.flatMap(([, p]) => {
-				const file = workspaceFile(cwd, join(cwd, p));
-				return file ? [readFileSync(file, "utf8")] : [];
-			});
+		if (!baselineSha) return [];
+		const changed = ((await changedSince(sandboxExec, cwd, baselineSha)) ?? []).filter(
+			([status, p]) => status !== "D" && isTestPath(p, state.brief?.check),
+		);
+		const words = note.split(/[\s`'"(),;]+/).map((w) => w.replace(/^\.\//, "").replace(/[.:]+$/, ""));
+		const files = changed.map(([, p]) => p).filter((p) => words.some((w) => w === p || (!w.includes("/") && w === basename(p))));
+		if (files.length) return files;
+		if (!testNames(note).length) return [];
+		const sources = changed.flatMap(([, p]) => {
+			const file = workspaceFile(cwd, join(cwd, p));
+			return file ? [readFileSync(file, "utf8")] : [];
+		});
 		return testsDefined(note, sources);
 	}
 
