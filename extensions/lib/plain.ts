@@ -245,8 +245,17 @@ export function teachPrompt(decision: string, goal: string, simpler: boolean, av
 /** Talk about the task instead of the text (seen live: Gemma left its drafting notes in the answer). */
 const META = /\b(the prompt|the original|draft \d|drafting|rewrite it|the instructions|word count|let me re-?read)\b/i;
 
-function parseText(raw: string): string | null {
-	const t = raw.trim().replace(/^["«“']+|["»”']+$/g, "").trim();
+const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+
+/** echo: the user's own request, which a rewrite sometimes repeats as its opening (seen live). */
+export function parseText(raw: string, echo = ""): string | null {
+	let t = raw.trim().replace(/^["«“']+|["»”']+$/g, "").trim();
+	const goal = norm(echo);
+	if (goal && norm(t).startsWith(goal)) {
+		const words = goal.split(" ").length;
+		const cut = [...t.matchAll(/[\p{L}\p{N}]+/gu)][words]?.index;
+		t = cut === undefined ? "" : t.slice(cut).replace(/^[^\p{L}\p{N}]+/u, "");
+	}
 	return t && !META.test(t) ? t.slice(0, 900) : null;
 }
 
@@ -274,9 +283,9 @@ export function factsKept(source: string, text: string): boolean {
 	return true;
 }
 
-async function plainText(llm: SideLLM, prompt: (avoid: string[]) => string, fallback: string, source = fallback): Promise<{ text: string; share: number }> {
+async function plainText(llm: SideLLM, prompt: (avoid: string[]) => string, fallback: string, source = fallback, echo = ""): Promise<{ text: string; share: number }> {
 	const r = await measured(llm, prompt, (raw) => {
-		const t = parseText(raw);
+		const t = parseText(raw, echo);
 		return t && factsKept(source, t) ? t : null;
 	}, (t) => t, swapJargon);
 	const text = r?.value ?? swapJargon(fallback);
@@ -317,6 +326,7 @@ export function plainMessage(llm: SideLLM, message: string, goal: string, notDon
 			].join("\n") + avoidLine(avoid),
 		message,
 		[goal, message, ...notDone].join("\n"),
+		goal,
 	);
 }
 

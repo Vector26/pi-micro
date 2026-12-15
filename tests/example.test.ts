@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
-import { factsKept, usageOf } from "../extensions/lib/plain.ts";
+import { factsKept, parseText, usageOf } from "../extensions/lib/plain.ts";
 import { call, fakeUI, harness, say, seen } from "./helpers.ts";
 
 test("plain rewrite: numbers keep their meaning (a 20% tip never becomes $20)", () => {
@@ -52,4 +52,11 @@ test("plain summary: the commands to type are copied from the reply, tests left 
 	const reply = "Done.\n\n```bash\n# default tip\npython3 split.py 100 5\n$ python3 split.py 100 5 20\npython3 -m pytest -q\n```\nAlso `python3 split.py 100 5` and `split.py` and `node x.js`.";
 	assert.deepEqual(usageOf(reply), ["python3 split.py 100 5", "python3 split.py 100 5 20", "node x.js"]);
 	assert.deepEqual(usageOf("I finished it."), []);
+});
+
+test("plain summary: a rewrite that opens by repeating the user's request loses that opening", () => {
+	const goal = "My age calculator says I am 31 but I am 30. Can you fix it?";
+	assert.equal(parseText("My age calculator says I am 31 but I am 30. Can you fix it?\n\nI have fixed this! It now checks the day.", goal), "I have fixed this! It now checks the day.");
+	assert.equal(parseText("I have fixed your age calculator.", goal), "I have fixed your age calculator.");
+	assert.equal(parseText(goal, goal), null);
 });
