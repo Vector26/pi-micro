@@ -206,7 +206,7 @@ export function parseQuestion(raw: string, n: number): PlainQuestion | null {
 		if (!l) return null;
 		options.push(l.replace(/^\d+\s*[:.)-]\s*/, ""));
 	}
-	if (!question || options.some((o) => !o) || new Set(options).size !== n) return null;
+	if (!question || META.test([question, ...options].join(" ")) || options.some((o) => !o) || new Set(options).size !== n) return null;
 	return { question, options };
 }
 
@@ -242,9 +242,12 @@ export function teachPrompt(decision: string, goal: string, simpler: boolean, av
 	);
 }
 
+/** Talk about the task instead of the text (seen live: Gemma left its drafting notes in the answer). */
+const META = /\b(the prompt|the original|draft \d|drafting|rewrite it|the instructions|word count|let me re-?read)\b/i;
+
 function parseText(raw: string): string | null {
 	const t = raw.trim().replace(/^["«“']+|["»”']+$/g, "").trim();
-	return t ? t.slice(0, 900) : null;
+	return t && !META.test(t) ? t.slice(0, 900) : null;
 }
 
 async function plainText(llm: SideLLM, prompt: (avoid: string[]) => string, fallback: string): Promise<{ text: string; share: number }> {

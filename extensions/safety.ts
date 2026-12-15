@@ -47,7 +47,9 @@ const HARNESS_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SANDBOXED = ["read", "write", "edit", "bash"] as const;
 type Sandboxed = (typeof SANDBOXED)[number];
 /** Tools allowed to run at all. Anything else (grep, find, ls, other extensions) would run on the host. */
-const ALLOWED = new Set<string>([...SANDBOXED, "agenda", "brief", "propose_action", "clone"]);
+/** pi-micro's own tools are safe by construction: ask talks to the user, scout searches inside the sandbox,
+ * lookup only reads the workspace's code index, research fetches public https pages through its SSRF guard. */
+export const ALLOWED = new Set<string>([...SANDBOXED, "agenda", "brief", "propose_action", "clone", "ask", "scout", "lookup", "research"]);
 const CLONE_TIMEOUT_MS = 300_000;
 
 type CloneRunner = (spec: SandboxSpec, argv: string[], signal?: AbortSignal) => Promise<RunResult>;
