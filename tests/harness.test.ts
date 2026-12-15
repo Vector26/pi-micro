@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { type Context, fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall } from "@mariozechner/pi-ai";
-import { withThinkingCap } from "../extensions/pi-micro.ts";
+import { serverCapsThinking, withThinkingCap } from "../extensions/pi-micro.ts";
 import { type CheckRunner, summarize } from "../extensions/lib/check.ts";
 import { allSeen, call, fakeUI, harness, say, seen, until } from "./helpers.ts";
 
@@ -449,6 +449,10 @@ test("thinking is capped at the server for local reasoning models only", () => {
 	assert.equal(withThinkingCap({ ...local, baseUrl: "https://openrouter.ai/api/v1" }, { model: "g" }), undefined, "remote APIs reject unknown fields");
 	assert.equal(withThinkingCap({ ...local, reasoning: false }, { model: "g" }), undefined);
 	assert.equal(withThinkingCap(local, { model: "g", thinking_budget_tokens: 99 }), undefined, "an explicit budget wins");
+	// The server ends a capped reply's thinking and the reply keeps it: the watchdog then cuts loops, not length.
+	assert.equal(serverCapsThinking(local), true);
+	assert.equal(serverCapsThinking({ ...local, baseUrl: "https://openrouter.ai/api/v1" }), false, "remote: the watchdog still cuts by length");
+	assert.equal(serverCapsThinking(undefined), false);
 });
 
 test("headless stops: the follow-up cap counts stops in a row without a file change (seen live: Redis quit at 35 of 60 min)", async (t) => {

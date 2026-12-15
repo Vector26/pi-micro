@@ -187,6 +187,16 @@ export function withThinkingCap(model: unknown, payload: unknown, tokens = THINK
 	return { ...p, thinking_budget_tokens: tokens };
 }
 
+/**
+ * Whether requests to this model carry the server-side thinking cap: the server then ends the thinking itself and the
+ * reply keeps it, so the watchdog cuts loops only, not length. Cutting by length as well threw away reasoning that was
+ * still converging (seen live: 104 of 132 stopped replies in a day of benchmark runs, one right after "so the fix is
+ * to use -exponent").
+ */
+export function serverCapsThinking(model: unknown): boolean {
+	return withThinkingCap(model, {}) !== undefined;
+}
+
 type Msg = { role: string; content?: unknown; timestamp?: number; toolCallId?: string; stopReason?: string };
 
 function thinkingOf(content: unknown): string {
@@ -1333,7 +1343,7 @@ export default function piMicro(pi: ExtensionAPI) {
 		if (ev.type !== "thinking_delta" || !ev.delta) return;
 		let reason = "";
 		const budget = cfg.thinkBudget * 2 ** Math.min(stalls, 2);
-		if (thinking.length > budget) reason = `thinking passed ${budget} chars`;
+		if (thinking.length > budget && !serverCapsThinking(ctx.model)) reason = `thinking passed ${budget} chars`;
 		else if (thinking.length >= nextLoopProbe) {
 			nextLoopProbe += LOOP_PROBE * 2;
 			const norm = thinking.toLowerCase().replace(/\s+/g, " ");

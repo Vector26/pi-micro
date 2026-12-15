@@ -252,7 +252,7 @@ sequenceDiagram
 |---|---|---|
 | 📌 **anchor** | ends every LLM call with the goal, the step and the one thing to do; never stored, never piles up | `context` hook |
 | 🧭 **flow** | the phases above, moved by measured facts | `lib/flow.ts` |
-| ⏱️ **watchdog** | thinking over budget or repeating itself (a passage on its third pass), or 200 blank characters in a row: the reply is stopped and resumed with the end of its reasoning ("act on it"; a loop is not handed back); each stop with no action in between doubles the next budget (up to 4x); one thinking level down where the provider takes levels. Over 4000 chars of text before any tool call is code typed as text: stopped, "write files". A reply cut off at the output limit gets a note to write big files in pieces | `message_update` |
+| ⏱️ **watchdog** | thinking over budget (only where the server does not cap thinking itself: a local reasoning model gets a 4096-token cap and keeps its reasoning) or repeating itself (a passage on its third pass), or 200 blank characters in a row: the reply is stopped and resumed with the end of its reasoning ("act on it"; a loop is not handed back); each stop with no action in between doubles the next budget (up to 4x); one thinking level down where the provider takes levels. Over 4000 chars of text before any tool call is code typed as text: stopped, "write files". A reply cut off at the output limit gets a note to write big files in pieces | `message_update` |
 | 📋 **agenda** | the goal verbatim, later instructions, the plan with one NOW item; survives compaction and resume | `lib/agenda.ts` |
 | ✂️ **aging** | tool output older than the newest 4 is clipped, in steps of 4 so the KV cache stays warm | `lib/compact.ts` |
 | 🗜️ **compact** | mid-run virtual cut at 40-70% fill, replaced by an agenda checkpoint (pi itself only compacts at the end of a run) | `lib/compact.ts` |
@@ -416,7 +416,7 @@ turns, tokens and every harness event. `--notify` POSTs a one-line summary to `1
 | `PI_MICRO_BEST_TIMEOUT` | `40` | Minutes per `pi-micro-best` candidate |
 | `PI_MICRO_CLONE_HOSTS` | — (none) | Hosts a headless run may clone from, e.g. `github.com,gitlab.com`; with a UI you approve each clone |
 | `PI_MICRO_KNOWLEDGE_DIR` | `~/.local/state/pi-micro/knowledge` | Per-project knowledge files |
-| `PI_MICRO_THINK_BUDGET` | `6000` | Thinking chars per message before the watchdog fires |
+| `PI_MICRO_THINK_BUDGET` | `6000` | Thinking chars per message before the watchdog fires (models without a server-side thinking cap) |
 | `PI_MICRO_AGING_KEEP` | `4` | Tool results kept whole |
 | `PI_MICRO_COMPACT_AT` / `_AT_MILESTONE` | `0.7` / `0.4` | Context fill for a virtual cut |
 | `PI_MICRO_COMPACT_NOTES` | `1` | Ask the model for working notes during compaction (`0` = harness-only summary) |
