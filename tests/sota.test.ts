@@ -3,7 +3,7 @@
  * mutation testing of the tests, the slot-filling clarification fork and the fresh-context scout.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -379,5 +379,45 @@ test("claims (headless): a REVIEW answer that cites a missing test or line is se
 	await session.prompt("The test in tests/test_calc.py fails. Fix calc.py");
 	await session.agent.waitForIdle();
 	assert.match(views[5], /\[pi-micro claims\] Your answer cites what does not exist[\s\S]*calc\.py:12 is past the end[\s\S]*no test file contains test_add_negative/);
+	assert.equal(faux.getPendingResponseCount(), 0);
+});
+
+test("claims: output an answer shows is replayed on a copy; invented output is named, the user's files are untouched", async () => {
+	const { shownRuns, wrongOutputs } = await import("../extensions/lib/claims.ts");
+	const { hostExec } = await import("./helpers.ts");
+	const ws = mkdtempSync(join(tmpdir(), "pim-shown-"));
+	writeFileSync(join(ws, "split.py"), "import sys\nt, n, p = float(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])\nprint(f'Each pays {t * (1 + p / 100) / n:.2f}')\n");
+	writeFileSync(join(ws, "shop.py"), "import sys\nopen('list.txt', 'a').write(sys.argv[2] + '\\n') if sys.argv[1] == 'add' else print(open('list.txt').read().strip())\n");
+	const reply = [
+		"Try it:",
+		"```bash\n$ python3 split.py 120 4 15\nEach pays 30.00\n$ python3 split.py 100 4 20\nEach pays 30.00\n```",
+		"```\n$ python3 shop.py add milk\n$ python3 shop.py list\nmilk\n$ cat list.txt | wc -l\n1\n```",
+	].join("\n");
+	const runs = shownRuns(reply);
+	assert.deepEqual(runs.map((r) => r.cmd), ["python3 split.py 120 4 15", "python3 split.py 100 4 20", "python3 shop.py add milk", "python3 shop.py list"], "pipes are not replayed");
+	assert.deepEqual(await wrongOutputs(hostExec(), ws, runs), ["`python3 split.py 120 4 15` prints «Each pays 34.50», not «Each pays 30.00»"]);
+	assert.ok(!existsSync(join(ws, "list.txt")), "replayed on a copy: the shown `add milk` did not touch the workspace");
+	assert.deepEqual(await wrongOutputs(hostExec(), ws, shownRuns("No commands here.")), []);
+});
+
+test("claims (headless): a REVIEW answer showing output the program does not print is sent back", async (t) => {
+	const { session, faux, cwd } = await harness(t, {
+		check: async (_c, dir) => (readFileSync(join(dir, "calc.py"), "utf8").includes("a + b") ? summarize(0, "1 passed", 1) : summarize(1, "assert add(1, 2) == 3\n1 failed", 1)),
+	});
+	mkdirSync(join(cwd, "tests"));
+	writeFileSync(join(cwd, "tests", "test_calc.py"), "from calc import add\ndef test_add(): assert add(1, 2) == 3\n");
+	writeFileSync(join(cwd, "calc.py"), "import sys\ndef add(a, b):\n    return a - b\nif __name__ == '__main__': print(add(int(sys.argv[1]), int(sys.argv[2])))\n");
+	const { views, step } = recorder();
+	faux.setResponses([
+		step(() => call("brief", BRIEF)),
+		step(() => call("agenda", { op: "plan", items: ["fix add"] })),
+		step(() => call("read", { path: "calc.py" })),
+		step(() => call("edit", { path: "calc.py", edits: [{ oldText: "a - b", newText: "a + b" }] })),
+		step(() => say("Fixed. C1: calc.py:3, proven by tests/test_calc.py::test_add.\n```\n$ python3 calc.py 2 2\n5\n```")),
+		step(() => say("Fixed. C1: calc.py:3, proven by tests/test_calc.py::test_add.\n```\n$ python3 calc.py 2 2\n4\n```")),
+	]);
+	await session.prompt("The test in tests/test_calc.py fails. Fix calc.py");
+	await session.agent.waitForIdle();
+	assert.match(views[5], /\[pi-micro claims\] Your answer shows output the program does not print[\s\S]*`python3 calc\.py 2 2` prints «4», not «5»/);
 	assert.equal(faux.getPendingResponseCount(), 0);
 });

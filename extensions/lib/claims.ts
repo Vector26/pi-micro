@@ -8,8 +8,9 @@
  *             (scout) must exist in the workspace; URLs in a research answer must be among the pages it was given.
  * Fails open: anything that cannot be checked is not reported.
  */
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import type { Exec } from "./checkpoint.ts";
 import { isTestPath } from "./flow.ts";
 import { workspaceFile } from "./sandbox.ts";
@@ -198,4 +199,58 @@ export function unsourcedUrls(answer: string, sources: string[]): string[] {
 	const norm = (u: string) => u.replace(/[).,;\]]+$/, "").replace(/\/$/, "");
 	const known = new Set(sources.map(norm));
 	return [...new Set([...answer.matchAll(/https?:\/\/[^\s<>"')\]]+/g)].map((m) => norm(m[0])))].filter((u) => !known.has(u));
+}
+
+// ---------------------------------------------------------------- shown output
+
+export interface ShownRun {
+	cmd: string;
+	/** The lines the answer shows under the command (may be empty: a command that only changes state). */
+	out: string[];
+}
+
+const SHOWN_CMD = /^(?:python3?|node|java|ruby|php|bash|sh|\.\/)(?:\s|\S*\s|$)/;
+const MAX_SHOWN = 6;
+
+/** `$ command` lines in an answer's code blocks, in order, each with the output shown under it. */
+export function shownRuns(text: string): ShownRun[] {
+	const runs: ShownRun[] = [];
+	for (const block of text.matchAll(/```[^\n]*\n([\s\S]*?)```/g)) {
+		let cur: ShownRun | null = null;
+		for (const line of block[1].split("\n")) {
+			const cmd = /^\s*\$\s+(.+?)\s*$/.exec(line)?.[1];
+			if (cmd) {
+				cur = { cmd, out: [] };
+				runs.push(cur);
+			} else if (cur && line.trim() && !line.trim().startsWith("#")) cur.out.push(line.trim());
+		}
+	}
+	// Only plain program runs are replayed: no pipes, redirects, chains or substitutions.
+	return runs.filter((r) => SHOWN_CMD.test(r.cmd) && !/[|;&<>`$]/.test(r.cmd)).slice(0, MAX_SHOWN);
+}
+
+const flat = (s: string) => s.replace(/\s+/g, " ").trim();
+
+/**
+ * Output an answer shows that the program does not print. The commands are replayed in order in the sandbox, on a
+ * throwaway copy of the workspace (a shown `add milk` must not change the user's list). Fails open.
+ */
+export async function wrongOutputs(exec: Exec, ws: string, runs: ShownRun[]): Promise<string[]> {
+	if (!runs.some((r) => r.out.length)) return [];
+	const copy = mkdtempSync(join(tmpdir(), "pi-micro-shown-"));
+	const out: string[] = [];
+	try {
+		cpSync(ws, copy, { recursive: true, filter: (src) => ![".git", "__pycache__", ".pytest_cache"].includes(basename(src)) });
+		for (const r of runs) {
+			const res = await exec(["bash", "-c", r.cmd], copy, { timeoutMs: 20_000 });
+			const got = flat(`${res.stdout.toString("utf8")}\n${res.stderr}`);
+			const miss = r.out.find((l) => !/^\.{3}|…$/.test(l) && !got.includes(flat(l)));
+			if (miss !== undefined) out.push(`\`${r.cmd}\` prints «${got.slice(0, 160) || "nothing"}», not «${miss.slice(0, 120)}»`);
+		}
+	} catch {
+		return [];
+	} finally {
+		rmSync(copy, { recursive: true, force: true });
+	}
+	return out;
 }

@@ -72,7 +72,7 @@ import {
 import { type CheckResult, type CheckRunner, checkTimeout, sandboxRunner } from "./lib/check.ts";
 import { changedSince, checkpoint, diffSince, type Exec, listCheckpoints, restoreFiles } from "./lib/checkpoint.ts";
 import { addLessons, type Knowledge, knowledgePath, knowledgePrompt, lessonsIn, readKnowledge, writeKnowledge } from "./lib/knowledge.ts";
-import { badCitations, missingRefs, refsNote, unsourcedUrls } from "./lib/claims.ts";
+import { badCitations, missingRefs, refsNote, shownRuns, unsourcedUrls, wrongOutputs } from "./lib/claims.ts";
 import {
 	buildIndex,
 	type CodeIndex,
@@ -1538,10 +1538,17 @@ export default function piMicro(pi: ExtensionAPI) {
 			nudge = `[pi-micro] Your reply contains a ${asText} call written as text. Text does not run: make the ${asText} tool call itself.`;
 		} else if (now === "done" || now === "review") {
 			const bad = on("claims") ? badCitations(ctx.cwd, reply, state.brief?.check) : [];
+			// Seen live: an answer showed `$ python3 split.py 120 4 15` printing 30.00; the program printed 34.50.
+			const wrong = on("claims") && !bad.length && !(lastCheck && !lastCheck.ok) ? await wrongOutputs(sandboxExec, ctx.cwd, shownRuns(reply)) : [];
 			if (lastCheck && !lastCheck.ok) nudge = `[pi-micro] The check \`${state.brief?.check}\` FAILS (the harness ran it), so the work is not done:\n${lastCheck.tail}`;
 			else if (bad.length) {
 				log("claims_review", { n: bad.length });
 				nudge = `[pi-micro claims] Your answer cites what does not exist (the harness looked):\n${bad.map((b) => `- ${b}`).join("\n")}\nCheck each one against the files, then answer again.`;
+			} else if (wrong.length) {
+				log("claims_output", { n: wrong.length });
+				nudge =
+					`[pi-micro claims] Your answer shows output the program does not print (the harness ran each command on a copy of the workspace):\n${wrong.map((w) => `- ${w}`).join("\n")}\n` +
+					"Run it yourself and show what it really prints. If the program is wrong, fix it first.";
 			} else if (on("finish") && !cannotNudged && cannotIn(reply)) {
 				// "Where it can't, it asks": an admission is never the end of the run.
 				cannotNudged = true;
