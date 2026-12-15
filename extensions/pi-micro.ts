@@ -557,6 +557,7 @@ export default function piMicro(pi: ExtensionAPI) {
 		}
 		sessionId = ctx.sessionManager.getSessionId();
 		gates = new GateTracker(ctx.cwd);
+		if (on("aging")) gates.clipAfter = cfg.agingKeep;
 		cut = undefined;
 		workAfterCut = 0;
 		resetFlow();

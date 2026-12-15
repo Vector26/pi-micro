@@ -63,6 +63,14 @@ export class GateTracker {
 	errorStreak = 0;
 	/** Blocks since the agenda last moved (drift signal). */
 	blocks = 0;
+	/**
+	 * Tool calls after which an earlier result is clipped from what the model sees (the aging layer), or Infinity
+	 * when nothing is clipped. A read that old is no longer on screen, so reading it again is not a repeat.
+	 */
+	clipAfter = Number.POSITIVE_INFINITY;
+	/** Calls seen so far, and when each read last ran. */
+	private calls = 0;
+	private lastRead = new Map<string, number>();
 
 	constructor(cwd: string) {
 		this.cwd = cwd;
@@ -122,7 +130,11 @@ export class GateTracker {
 		}
 		const fp = fingerprint(tool, input);
 		const seen = this.recent.filter((f) => f === fp).length;
-		if (seen >= 2) {
+		this.calls++;
+		// Seen on a real bug (iceberg-4284): 24 of 26 refused re-reads were of files whose earlier read had been
+		// clipped by aging; the model could no longer see the file and was told the result would be the same.
+		const clipped = tool === "read" && this.calls - (this.lastRead.get(fp) ?? this.calls) > this.clipAfter;
+		if (seen >= 2 && !clipped) {
 			return this.block(
 				`This exact ${tool} call already ran ${seen} times and nothing changed since. Its result will be the same. Do something different, or mark the task blocked with agenda op=block.`,
 			);
@@ -137,6 +149,7 @@ export class GateTracker {
 
 	/** Record a call that was allowed to run (fingerprint window). */
 	recordCall(tool: string, input: Record<string, unknown>): void {
+		if (tool === "read") this.lastRead.set(fingerprint(tool, input), this.calls);
 		this.recent.push(fingerprint(tool, input));
 		if (this.recent.length > REPEAT_WINDOW) this.recent.shift();
 	}

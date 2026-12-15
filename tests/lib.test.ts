@@ -161,6 +161,28 @@ test("gates: a bash command that is only comments is refused (seen live: sent 12
 	assert.equal(g.check("bash", { command: "echo '#'" }), null);
 });
 
+test("gates: a read whose earlier result aging clipped may run again; one still on screen may not (seen on iceberg-4284)", () => {
+	const g = new GateTracker(mkdtempSync(join(tmpdir(), "pim-")));
+	g.clipAfter = 4;
+	const read = { path: "a.py" };
+	for (let i = 0; i < 2; i++) {
+		assert.equal(g.check("read", read), null);
+		g.recordCall("read", read);
+	}
+	assert.match(g.check("read", read) ?? "", /already ran 2 times/, "the last read is still on screen");
+	for (let i = 0; i < 4; i++) {
+		assert.equal(g.check("bash", { command: `ls ${i}` }), null);
+		g.recordCall("bash", { command: `ls ${i}` });
+	}
+	assert.equal(g.check("read", read), null, "clipped by now: reading again is not a repeat");
+	g.recordCall("read", read);
+	assert.match(g.check("read", read) ?? "", /already ran/, "and once read again it is on screen again");
+	const plain = new GateTracker(mkdtempSync(join(tmpdir(), "pim-")));
+	for (let i = 0; i < 2; i++) plain.recordCall("read", read);
+	for (let i = 0; i < 6; i++) plain.recordCall("bash", { command: `ls ${i}` });
+	assert.match(plain.check("read", read) ?? "", /already ran/, "aging off: nothing is clipped");
+});
+
 test("gates: error streak counts failing actions only", () => {
 	const g = new GateTracker(mkdtempSync(join(tmpdir(), "pim-")));
 	g.onResult("bash", { command: "make" }, false, "boom\n\nCommand exited with code 2");
