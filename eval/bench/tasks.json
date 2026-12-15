@@ -190,5 +190,101 @@
       "number": 4373
     },
     "lang": "python"
+  },
+  {
+    "id": "iceberg-4744",
+    "repo": "https://github.com/apache/iceberg-python",
+    "mirror": "iceberg-python.git",
+    "gh": "apache/iceberg-python",
+    "fix_pr": 4745,
+    "issue": {
+      "kind": "github",
+      "number": 4744
+    },
+    "lang": "python"
+  },
+  {
+    "id": "iceberg-4647",
+    "repo": "https://github.com/apache/iceberg-python",
+    "mirror": "iceberg-python.git",
+    "gh": "apache/iceberg-python",
+    "fix_pr": 4649,
+    "issue": {
+      "kind": "github",
+      "number": 4647
+    },
+    "lang": "python"
+  },
+  {
+    "id": "iceberg-4525",
+    "repo": "https://github.com/apache/iceberg-python",
+    "mirror": "iceberg-python.git",
+    "gh": "apache/iceberg-python",
+    "fix_pr": 4531,
+    "issue": {
+      "kind": "github",
+      "number": 4525
+    },
+    "lang": "python"
+  },
+  {
+    "id": "iceberg-4445",
+    "repo": "https://github.com/apache/iceberg-python",
+    "mirror": "iceberg-python.git",
+    "gh": "apache/iceberg-python",
+    "fix_pr": 4446,
+    "issue": {
+      "kind": "github",
+      "number": 4445
+    },
+    "lang": "python"
+  },
+  {
+    "id": "iceberg-3744",
+    "repo": "https://github.com/apache/iceberg-python",
+    "mirror": "iceberg-python.git",
+    "gh": "apache/iceberg-python",
+    "fix_pr": 4409,
+    "issue": {
+      "kind": "github",
+      "number": 3744
+    },
+    "lang": "python"
+  },
+  {
+    "id": "iceberg-3633",
+    "repo": "https://github.com/apache/iceberg-python",
+    "mirror": "iceberg-python.git",
+    "gh": "apache/iceberg-python",
+    "fix_pr": 4340,
+    "issue": {
+      "kind": "github",
+      "number": 3633
+    },
+    "lang": "python"
+  },
+  {
+    "id": "iceberg-4188",
+    "repo": "https://github.com/apache/iceberg-python",
+    "mirror": "iceberg-python.git",
+    "gh": "apache/iceberg-python",
+    "fix_pr": 4338,
+    "issue": {
+      "kind": "github",
+      "number": 4188
+    },
+    "lang": "python"
+  },
+  {
+    "id": "iceberg-4187",
+    "repo": "https://github.com/apache/iceberg-python",
+    "mirror": "iceberg-python.git",
+    "gh": "apache/iceberg-python",
+    "fix_pr": 4319,
+    "issue": {
+      "kind": "github",
+      "number": 4187
+    },
+    "lang": "python"
   }
 ]
