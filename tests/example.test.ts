@@ -75,6 +75,33 @@ test("brief: a check that only runs the program is refused (it passes whatever t
 	for (const ok of ["python3 -m pytest -q", "bash test_split.sh", "npm test", "node --test", "cargo test", "mvn -q verify", "make check", "go test ./...", "tox -q"]) {
 		assert.equal(briefProblem(sum, crit, ok), null, ok);
 	}
+	assert.equal(briefProblem(sum, crit, "python3 split.py 100 4 20", { programCheckOk: true }), null, "refused once, then it stands");
+});
+
+test("brief: the check refusal names the request's own test command (seen live: the generic one did not run there)", async () => {
+	const { briefProblem, requestTestCommand } = await import("../extensions/lib/brief.ts");
+	const request =
+		"Fix `TableMetadata.specs_struct()` after `update_spec().remove_field(...)`.\n" +
+		"Run tests with `env -u PYTHONPATH .venv/bin/python -m pytest -q tests/<file>.py`; the whole suite is slow.";
+	const cmd = requestTestCommand(request);
+	assert.equal(cmd, "env -u PYTHONPATH .venv/bin/python -m pytest -q tests/<file>.py", "spec in a code name is not a test command");
+	assert.equal(requestTestCommand("Run `mvn -q -o test -Dtest=FooTest` after `StringUtils.abbreviate`"), "mvn -q -o test -Dtest=FooTest");
+	assert.equal(requestTestCommand("No command here, only `foo()`."), undefined);
+	const why = briefProblem("Fix the spec struct lookup for dropped columns.", ["a", "b"], ".venv/bin/python repro.py", { testCommand: cmd });
+	assert.match(why ?? "", /the request gives `env -u PYTHONPATH \.venv\/bin\/python -m pytest -q tests\/<file>\.py`/);
+	assert.match(why ?? "", /send the same brief again: it is accepted then/);
+});
+
+test("brief (headless): a check that runs the program is refused once, then the same brief is accepted (seen live: 35 minutes stuck)", async (t) => {
+	const { session, faux } = await harness(t);
+	const views: string[] = [];
+	const step = (fn: () => unknown) => ((ctx: Context) => (views.push(seen(ctx)), fn())) as never;
+	const brief = { summary: "Make the spec lookup survive a dropped partition column.", criteria: ["inspect works after the drop", "old tests pass"], check: ".venv/bin/python repro.py" };
+	faux.setResponses([step(() => call("brief", brief)), step(() => call("brief", brief)), step(() => say("ok"))]);
+	await session.prompt("inspect fails after dropping an old partition column. Run tests with `.venv/bin/python -m pytest -q tests/test_x.py`.");
+	await session.agent.waitForIdle();
+	assert.match(views[1], /Brief not accepted: check `\.venv\/bin\/python repro\.py` runs the program[^\n]*the request gives `\.venv\/bin\/python -m pytest -q tests\/test_x\.py`/);
+	assert.match(views[2], /Brief recorded/);
 });
 
 test("plain brief: when no rewrite is usable the person sees their own request, never the technical summary", async () => {

@@ -219,7 +219,8 @@ sequenceDiagram
 
 - **The brief** (summary ≤100 words, 2-12 testable criteria, the check command, assumptions) is confirmed or
   corrected by you in a dialog; a headless run records it. The harness runs the check right away, so a bug fix
-  starts from its measured failure.
+  starts from its measured failure. A check that runs the program instead of tests is refused once (naming the
+  request's own test command, if it gives one); the same brief sent again is accepted, so a refusal never stalls a run.
 - **The check is run by the harness**, in the sandbox, after every change. Its result is appended to that change's
   tool result (`[pi-micro] CHECK FAILING (exit 1): <last 15 lines>`). When it turns green in BUILD, the harness
   closes the step. Nothing is inferred from what the model says or which commands it runs.

@@ -82,6 +82,18 @@ export function proseWords(text: string): number {
 
 /** A command that runs tests: a test runner, or a script or target named for tests (test, spec, check, verify, tox, nox, bats). */
 const RUNS_TESTS = /test|spec|check|verify|tox|nox|bats/i;
+/** A test runner named in a command. */
+const TEST_RUNNER = /\b(?:pytest|unittest|tox|nox|mvnw?|gradlew?|go test|cargo test|(?:npm|yarn|pnpm)(?: run)? test|jest|vitest|mocha|rspec|phpunit|ctest|make (?:test|check)|bats)\b/;
+
+/**
+ * The test command the request itself gives in backticks, if any. Seen live: the request said to run
+ * `env -u PYTHONPATH .venv/bin/python -m pytest -q tests/<file>.py`, the refusal suggested `python3 -m pytest -q`
+ * (no packages there), and the model gave up on the brief.
+ */
+export function requestTestCommand(request: string): string | undefined {
+	for (const m of request.matchAll(/`([^`\n]{4,200})`/g)) if (TEST_RUNNER.test(m[1])) return m[1].trim();
+	return undefined;
+}
 
 /**
  * The items of a list the model sent as an array or as one string: one per line (a typed "\n" too), or numbered
@@ -110,7 +122,17 @@ function inlineNumbered(item: string): string[] {
 	return [...parts, rest];
 }
 
-export function briefProblem(summary: string, criteria: string[], check: string): string | null {
+/**
+ * Why a brief is not accepted, or null. programCheckOk: a check that runs the program instead of tests was refused once
+ * already, so it stands. testCommand: the request's own test command, named in the check refusals.
+ */
+export function briefProblem(
+	summary: string,
+	criteria: string[],
+	check: string,
+	opts: { programCheckOk?: boolean; testCommand?: string } = {},
+): string | null {
+	const example = opts.testCommand ? `the request gives \`${opts.testCommand}\`` : "e.g. `python3 -m pytest -q`";
 	const n = wordCount(summary);
 	if (n < 5) return "summary: restate the request in your own words (at most 100 words).";
 	if (n > REPLY_WORDS) return `summary has ${n} words; keep it to ${REPLY_WORDS}.`;
@@ -121,11 +143,16 @@ export function briefProblem(summary: string, criteria: string[], check: string)
 	const long = criteria.findIndex((c) => wordCount(c) > CRITERION_WORDS);
 	if (long >= 0) return `criterion ${long + 1} is longer than ${CRITERION_WORDS} words; one short testable line each.`;
 	if (!check.trim() || check.includes("\n") || check.length > 200) {
-		return "check: the single shell command that runs the project's tests (exit code 0 = passing), e.g. `python3 -m pytest -q`. The harness runs it to decide when a step is done.";
+		return `check: the single shell command that runs the project's tests (exit code 0 = passing); ${example}. The harness runs it to decide when a step is done.`;
 	}
 	// Seen live: `python3 split.py 100 4 20` as the check passed whatever the code did, so every step closed on nothing.
-	if (!RUNS_TESTS.test(check)) {
-		return `check \`${check.trim()}\` runs the program, not tests: it passes whatever the program prints. Give the command that runs all the tests (exit code 0 = all pass), e.g. \`python3 -m pytest -q\`; a test can run the program and compare what it prints.`;
+	// Refused once only. Seen live: refused twice, the model never called brief again and spent 35 minutes unable to
+	// change a file (iceberg-4355).
+	if (!opts.programCheckOk && !RUNS_TESTS.test(check)) {
+		return (
+			`check \`${check.trim()}\` runs the program, not tests: it passes whatever the program prints. Give the command that runs the tests ` +
+			`(exit code 0 = all pass); ${example}. A test can run the program and compare what it prints. If no test command works here, send the same brief again: it is accepted then.`
+		);
 	}
 	return null;
 }

@@ -56,6 +56,7 @@ import {
 	ASK_EXTRA,
 	askProblem,
 	briefProblem,
+	requestTestCommand,
 	CONFIRM,
 	decisionLines,
 	listItems,
@@ -286,6 +287,8 @@ export default function piMicro(pi: ExtensionAPI) {
 	let finishNudged = false;
 	let laterAsks = 0;
 	let exampleAsked = false; // per goal: the user was asked for one concrete example before the brief
+	let programCheckRefused = false; // per goal: a brief whose check runs the program was refused once (the next stands)
+	let request = ""; // the whole first request: the goal keeps only its start, and a test command may come last
 	let casesAsked = false; // per goal: the user was asked about unusual situations before the brief
 	let finalReply = "";
 	const stuckAsked = new Set<string>();
@@ -595,6 +598,8 @@ export default function piMicro(pi: ExtensionAPI) {
 			openPoints.clear();
 			baselineSha = "";
 			exampleAsked = false;
+			programCheckRefused = false;
+			request = text;
 			casesAsked = false;
 			log("goal", { goal: state.goal.slice(0, 300) });
 		} else {
@@ -722,8 +727,13 @@ export default function piMicro(pi: ExtensionAPI) {
 				check: String(params.check ?? "").trim(),
 				by: ctx.hasUI ? "user" : "headless",
 			};
-			const problem = briefProblem(draft.summary, draft.criteria, draft.check);
-			if (problem) throw new Error(`[pi-micro] Brief not accepted: ${problem}`);
+			const testCommand = requestTestCommand(request || state.goal);
+			const problem = briefProblem(draft.summary, draft.criteria, draft.check, { programCheckOk: programCheckRefused, testCommand });
+			if (problem) {
+				// Refused for the check alone: the next brief keeps it (briefProblem says so).
+				if (!briefProblem(draft.summary, draft.criteria, draft.check, { programCheckOk: true })) programCheckRefused = true;
+				throw new Error(`[pi-micro] Brief not accepted: ${problem}`);
+			}
 			// A user who does not program confirms a plan by its gist; the exact use (names, commands, outputs) only comes
 			// from an example in their own words. Asked once per goal, before the first brief, unless they gave one already.
 			// Asked even after a done_when question: seen live, "Everything works exactly as it should." settled nothing.
