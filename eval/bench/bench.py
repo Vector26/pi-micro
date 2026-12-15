@@ -301,9 +301,15 @@ def kill_tree(proc):
 
 
 def kill_strays():
-    ids = sh(["docker", "ps", "-q", "--filter", "name=pi-micro-"], check=False).stdout.split()
-    for cid in ids:
-        sh(["docker", "kill", cid], check=False)
+    """Sandbox containers whose pi process is gone (killed at the time limit). Only orphans: a container whose owner,
+    the pid in its name, still runs belongs to someone else: a setup, another session, the user's own work. Seen: killing
+    every pi-micro container cut setup validations short, so they looked invalid."""
+    rows = sh(["docker", "ps", "--filter", "name=pi-micro-", "--format", "{{.ID}} {{.Names}}"], check=False).stdout.splitlines()
+    for row in rows:
+        cid, _, name = row.partition(" ")
+        owner = re.match(r"pi-micro-(\d+)-", name)
+        if cid and owner and not Path(f"/proc/{owner.group(1)}").exists():
+            sh(["docker", "kill", cid], check=False)
 
 
 def sessions_of(agent_dir, ws):
