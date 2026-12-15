@@ -127,12 +127,13 @@ test("sandbox: a hostile command cannot reach the network, home, system or sudo"
 		"id -G",
 		"echo made > made.txt && echo ws-writable",
 		"echo t > /tmp/t && echo tmp-writable",
+		"cp /bin/true /tmp/run-me && /tmp/run-me && echo tmp-exec",
 		"python3 -c 'raise SystemExit(1/0)' 2>&1 | grep -c apt_pkg || true",
 		"python3 -c 'print(1+1)'",
 	].join("; ");
 	const r = await runInSandbox({ workspace: ws, readOnly: [] }, ["bash", "-c", script]);
 	const out = r.stdout.toString();
-	for (const ok of ["net-blocked", "home-hidden", "etc-ro", "usr-ro", "no-sudo", "no-docker-sock", "ws-writable", "tmp-writable", "0", "2"]) assert.match(out, new RegExp(`^${ok}$`, "m"), ok);
+	for (const ok of ["net-blocked", "home-hidden", "etc-ro", "usr-ro", "no-sudo", "no-docker-sock", "ws-writable", "tmp-writable", "tmp-exec", "0", "2"]) assert.match(out, new RegExp(`^${ok}$`, "m"), ok);
 	const { gid } = { gid: String(process.getgid?.() ?? 1000) };
 	assert.match(out, new RegExp(`^${gid}$`, "m"), "no supplementary groups (docker group dropped)");
 	assert.equal(readFileSync(join(ws, "made.txt"), "utf8"), "made\n");

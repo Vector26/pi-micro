@@ -54,7 +54,9 @@ export function dockerArgs(spec: SandboxSpec, name: string, cwd: string, argv: s
 		// Network only for the harness's own approved git clone (lib/fetch.ts), never for the model's commands.
 		"--network", network ? "bridge" : "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--user", `${uid}:${gid}`, "--pids-limit", "256", "--memory", "2g", "--cpus", "4", "--log-driver", "none",
-		"--tmpfs", "/tmp:rw,size=512m,mode=1777", "--tmpfs", "/run:rw,size=8m",
+		// /tmp allows running files (docker mounts it noexec by default): `go test` runs its test binaries from there
+		// and Maven loads a native library from it; the workspace already allows that, so nothing is lost.
+		"--tmpfs", "/tmp:rw,exec,size=512m,mode=1777", "--tmpfs", "/run:rw,size=8m",
 		...mounts,
 		"-w", cwd,
 		"-e", "HOME=/tmp", "-e", "PATH=/usr/local/bin:/usr/bin:/bin", "-e", "LANG=C.UTF-8",
