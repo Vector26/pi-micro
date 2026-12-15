@@ -1,9 +1,13 @@
 /** Live findings: the user's concrete example is asked before the plan; a plain rewrite keeps the numbers' meaning. */
 import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
 import { factsKept, JARGON_MAX, parseQuestion, parseText, plainBrief, usageOf } from "../extensions/lib/plain.ts";
 import { call, fakeUI, harness, say, seen } from "./helpers.ts";
+import { PLAIN_READER } from "../extensions/pi-micro.ts";
+import { summarize } from "../extensions/lib/check.ts";
 
 test("plain rewrite: numbers keep their meaning (a 20% tip never becomes $20)", () => {
 	const src = "python3 split.py 100 4 20 splits a $100 bill for 4 people with a 20% tip: Each pays 30.00";
@@ -103,4 +107,35 @@ test("plain question: word counts and quotes a rewrite leaves are removed (seen 
 		options: ["Just do nothing and stay quiet.", "Show a note saying it did not work."],
 	});
 	assert.equal(parseText("So, it keeps your list on paper. (7 words)"), "So, it keeps your list on paper.");
+});
+
+test("done (UI, plain words): once the work is reviewed, every call tells the model its reader does not program", async (t) => {
+	const ui = fakeUI({ input: () => "", select: (_t: unknown, options: unknown) => (options as string[])[0] });
+	const { session, faux, cwd } = await harness(t, {
+		ui,
+		env: { PI_MICRO_OFF: "mutants" },
+		check: async (_c, dir) => (readFileSync(join(dir, "calc.py"), "utf8").includes("a + b") ? summarize(0, "1 passed", 1) : summarize(1, "assert add(1, 2) == 3\n1 failed", 1)),
+	});
+	mkdirSync(join(cwd, "tests"));
+	writeFileSync(join(cwd, "tests", "test_calc.py"), "from calc import add\ndef test_add(): assert add(1, 2) == 3\n");
+	writeFileSync(join(cwd, "calc.py"), "def add(a, b):\n    return a - b\n");
+	const views: string[] = [];
+	const step = (fn: () => unknown) => ((ctx: Context) => (views.push(seen(ctx)), fn())) as never;
+	faux.setResponses([
+		step(() => call("brief", { summary: "Fix add in calc.py so that the failing test passes again.", criteria: ["add returns the sum", "the check passes"], check: "python3 -m pytest -q" })),
+		say("NONE"),
+		say("So, I will fix the adding so that one plus two makes three again."),
+		step(() => call("agenda", { op: "plan", items: ["fix add"] })),
+		step(() => call("read", { path: "calc.py" })),
+		step(() => call("edit", { path: "calc.py", edits: [{ oldText: "a - b", newText: "a + b" }] })),
+		step(() => say("It adds correctly now.")),
+		step(() => say("Yes, you can use it now.")),
+	]);
+	await session.prompt("My calculator adds wrong. Fix it");
+	await session.agent.waitForIdle();
+	await session.prompt("Is it ready?");
+	await session.agent.waitForIdle();
+	assert.ok(!views[4].includes(PLAIN_READER), "not while working or reviewing");
+	assert.ok(views[5].includes(PLAIN_READER), "after the review");
+	assert.equal(faux.getPendingResponseCount(), 0);
 });

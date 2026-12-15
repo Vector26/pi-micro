@@ -123,6 +123,11 @@ const THINK_TOKENS = 4096;
 /** Thinking cap for the plain-language side chat's calls: rewording needs little. */
 const SIDE_THINK = 512;
 
+/** The done phase with a user who does not program (seen live: three follow-up replies about an "automatic checker"). */
+export const PLAIN_READER =
+	"The person reading has never programmed: everyday words only, no code, file, function or test names, no talk about how you checked your work. " +
+	"If they need to run it, give the exact command to type, on its own line.";
+
 let checkRunner: CheckRunner = sandboxRunner;
 /** The harness's own sandboxed commands (git checkpoints, the YAGNI audit). */
 let sandboxExec: Exec = (argv, cwd, opts) => runInSandbox({ workspace: cwd, readOnly: [] }, argv, opts);
@@ -1235,7 +1240,9 @@ export default function piMicro(pi: ExtensionAPI) {
 		}
 		if (on("anchor")) {
 			const refused = gates.blocks >= 3 ? " · Several calls were refused: do what this line says, or agenda op=block with the reason." : "";
-			parts.push(`[pi-micro] GOAL: «${clip(state.goal, 160)}»${now ? ` · ${phaseLine(now, state, facts(), ctx.hasUI)}${refused}` : ""}`);
+			// pi shows the model's replies as they are; once the work is reviewed, they are written for the person.
+			const reader = now === "done" && ctx.hasUI && on("plain") ? ` ${PLAIN_READER}` : "";
+			parts.push(`[pi-micro] GOAL: «${clip(state.goal, 160)}»${now ? ` · ${phaseLine(now, state, facts(), ctx.hasUI)}${reader}${refused}` : ""}`);
 		}
 		if (parts.length) appendToTail(messages, parts.join("\n\n"));
 		return { messages: messages as never };
