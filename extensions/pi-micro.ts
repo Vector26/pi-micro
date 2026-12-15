@@ -30,6 +30,7 @@ import {
 	emptyState,
 	type MicroState,
 	clip,
+	leafItems,
 	openItems,
 	renderAgenda,
 	restoreState,
@@ -69,7 +70,7 @@ import {
 	type Slot,
 } from "./lib/brief.ts";
 import { type CheckResult, type CheckRunner, checkTimeout, sandboxRunner } from "./lib/check.ts";
-import { changedSince, checkpoint, type Exec, listCheckpoints, restoreFiles } from "./lib/checkpoint.ts";
+import { changedSince, checkpoint, diffSince, type Exec, listCheckpoints, restoreFiles } from "./lib/checkpoint.ts";
 import { addLessons, type Knowledge, knowledgePath, knowledgePrompt, lessonsIn, readKnowledge, writeKnowledge } from "./lib/knowledge.ts";
 import { badCitations, missingRefs, refsNote, unsourcedUrls } from "./lib/claims.ts";
 import {
@@ -87,7 +88,10 @@ import {
 	searchIndex,
 	usesOf,
 } from "./lib/index.ts";
+import { cannotIn, hedgeIn, unfinished } from "./lib/finish.ts";
 import { mutantBlock, survivors } from "./lib/mutate.ts";
+import { BRIEF_PLAIN, JARGON_MAX, jargonShare, plainBrief, plainMessage, type SideLLM, type SideUI, sideChat, translateCorrection } from "./lib/plain.ts";
+import { envProblem, frames, whereBlock } from "./lib/trace.ts";
 import { runInSandbox, workspaceFile } from "./lib/sandbox.ts";
 import { scoutProblem, scoutPrompt, searchHits } from "./lib/scout.ts";
 import { parserFor, syntaxError } from "./lib/syntax.ts";
@@ -116,6 +120,8 @@ const THINK_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as con
 const LOOP_PROBE = 240;
 /** Server-side cap on one reply's thinking (tokens). Runaway thinking used to eat the whole 16k reply. */
 const THINK_TOKENS = 4096;
+/** Thinking cap for the plain-language side chat's calls: rewording needs little. */
+const SIDE_THINK = 512;
 
 let checkRunner: CheckRunner = sandboxRunner;
 /** The harness's own sandboxed commands (git checkpoints, the YAGNI audit). */
@@ -167,12 +173,12 @@ const MAX_ROLLBACKS = 2;
 const FORCE_IDLE_CAP = 30;
 
 /** The request payload with a thinking cap, or undefined to leave it as it is. */
-export function withThinkingCap(model: unknown, payload: unknown): Record<string, unknown> | undefined {
+export function withThinkingCap(model: unknown, payload: unknown, tokens = THINK_TOKENS): Record<string, unknown> | undefined {
 	const m = model as { api?: string; baseUrl?: string; reasoning?: boolean } | undefined;
 	if (!m?.reasoning || m.api !== "openai-completions" || !/\/\/(?:127\.0\.0\.1|localhost)[:/]/.test(m.baseUrl ?? "")) return undefined;
 	const p = payload as Record<string, unknown> | undefined;
 	if (!p || typeof p !== "object" || "thinking_budget_tokens" in p) return undefined;
-	return { ...p, thinking_budget_tokens: THINK_TOKENS };
+	return { ...p, thinking_budget_tokens: tokens };
 }
 
 type Msg = { role: string; content?: unknown; timestamp?: number; toolCallId?: string; stopReason?: string };
@@ -254,6 +260,17 @@ export default function piMicro(pi: ExtensionAPI) {
 	let localized = { goal: "", line: "" };
 	/** File text before an edit, by tool call id, for the syntax gate's undo. */
 	const preEdit = new Map<string, string>();
+	/** The checkpoint taken with the brief: the finish audit reads the change since then. */
+	let baselineSha = "";
+	/** What the model was unsure of, could not do, or left unfinished (result file; with a user it is asked). */
+	const openPoints = new Set<string>();
+	let lastGaps: string[] = [];
+	let hedgeSeen: unknown;
+	let cannotNudged = false;
+	let finishNudged = false;
+	let laterAsks = 0;
+	let finalReply = "";
+	const stuckAsked = new Set<string>();
 
 	// compaction bookkeeping
 	let cut: VirtualCut | undefined;
@@ -315,7 +332,7 @@ export default function piMicro(pi: ExtensionAPI) {
 	function writeResult(): void {
 		if (!cfg.resultFile) return;
 		try {
-			writeFileSync(cfg.resultFile, JSON.stringify({ goal: state.goal, phase: phase(), brief: state.brief ?? null, check: lastCheck ?? null, failed: state.failed }, null, 2));
+			writeFileSync(cfg.resultFile, JSON.stringify({ goal: state.goal, phase: phase(), brief: state.brief ?? null, check: lastCheck ? { ...lastCheck, output: undefined } : null, failed: state.failed, open: [...openPoints] }, null, 2));
 		} catch {
 			/* never breaks the agent */
 		}
@@ -360,6 +377,37 @@ export default function piMicro(pi: ExtensionAPI) {
 		gates.onProgress();
 	}
 
+	/** What keeps the work from being 100% done: steps given up, and the change since the baseline (lib/finish.ts). */
+	async function finishGaps(cwd: string): Promise<string[]> {
+		if (!on("finish")) return [];
+		const blocked = leafItems(state)
+			.filter((i) => i.status === "blocked")
+			.map((i) => `step ${i.id} «${clip(i.text, 60)}» was given up${i.note ? `: ${clip(i.note, 80)}` : ""}`);
+		const diff = baselineSha ? await diffSince(sandboxExec, cwd, baselineSha) : null;
+		return [...blocked, ...(diff ? unfinished(diff, state.brief?.check ?? "") : [])];
+	}
+
+	function finishBlock(gaps: string[]): string {
+		return gaps.length
+			? `\n[pi-micro FINISH] Not 100% done yet (the harness read your change since the baseline):\n${gaps.map((g) => `- ${g}`).join("\n")}\nFinish each one. If one cannot be done, say so plainly, and why.`
+			: "";
+	}
+
+	/** Where a failure is and whether it is the environment's, read off the whole error output (lib/trace.ts). */
+	function diagnosis(cwd: string, r: CheckResult): string {
+		if (!on("trace") || r.ok) return "";
+		const out = r.output ?? r.tail;
+		const where = whereBlock(frames(out, cwd), cwd);
+		const env = envProblem(out, cwd);
+		if (env) openPoints.add(`environment: ${env}`);
+		return (
+			(where ? `\n${where}` : "") +
+			(env
+				? `\n[pi-micro] This failure comes from the environment, not from your code: ${env}. Nothing can be installed here (no network). Do not change the code to work around it: tell the user (with a user present, call ask), and say so in your final answer.`
+				: "")
+		);
+	}
+
 	/**
 	 * A step closed (by the model or the harness): reset step facts, save a git checkpoint when it
 	 * closed green, and say what comes next (the REVIEW list carries the measured YAGNI findings).
@@ -389,7 +437,8 @@ export default function piMicro(pi: ExtensionAPI) {
 				log("mutants", { tried: m.tried, survived: m.lines.length });
 				mutants = mutantBlock(m.lines, m.tried);
 			}
-			return `${saved}\n${reviewList(state)}${auditBlock(findings)}${mutants}${on("knowledge") ? LESSON_ASK : ""}`;
+			lastGaps = await finishGaps(cwd);
+			return `${saved}\n${reviewList(state)}${auditBlock(findings)}${mutants}${finishBlock(lastGaps)}${on("knowledge") ? LESSON_ASK : ""}`;
 		}
 		return `${saved}${next ? `\nNEXT: ${phaseLine(next, state, facts(), false)}` : ""}`;
 	}
@@ -404,6 +453,10 @@ export default function piMicro(pi: ExtensionAPI) {
 	}
 
 	function resetFlow(): void {
+		cannotNudged = false;
+		finishNudged = false;
+		laterAsks = 0;
+		lastGaps = [];
 		lastCheck = undefined;
 		hasTests = false;
 		reviewed = false;
@@ -420,11 +473,37 @@ export default function piMicro(pi: ExtensionAPI) {
 	 * it does not keep patching on top of its own broken attempts. After MAX_ROLLBACKS the step is given up.
 	 * Returns the note for the tool result, or "" when nothing could be rolled back.
 	 */
-	async function rollback(cwd: string, r: CheckResult): Promise<string> {
+	async function rollback(cwd: string, r: CheckResult, ctx?: ExtensionContext): Promise<string> {
 		const check = state.brief?.check ?? "";
 		const { task } = activePath(state);
 		const last = clip(r.tail.split("\n").pop() ?? "", 120);
 		const why = sameFail >= SAME_FAIL ? `the same failure ${sameFail} times in a row` : `${redStreak} changes in a row and the check still fails`;
+		if (rollbacks >= MAX_ROLLBACKS && ctx?.hasUI && on("ask") && task && !stuckAsked.has(task.id)) {
+			// Stuck: with a user there, they are asked (in plain words, with the plain layer) before the step is given up.
+			stuckAsked.add(task.id);
+			const q = {
+				question: `Step «${clip(task.text, 100)}» still fails after ${rollbacks} rollbacks (${why}): ${last}. What should I do?`,
+				options: ["Try a different approach for this step", "Skip this step and finish the rest"],
+			};
+			let answer = "";
+			try {
+				answer = on("plain")
+					? await sideChat(sideLLM(ctx, undefined), sideUI(ctx, undefined), q, state.goal).then((o) => (o.delegated ? "" : o.decision))
+					: ((await ctx.ui.select(q.question, q.options, { timeout: 600_000 })) ?? "");
+			} catch (e) {
+				log("stuck_ask_failed", { error: String(e).slice(0, 200) });
+			}
+			log("stuck_ask", { id: task.id, answer: answer.slice(0, 120) });
+			if (answer && answer !== q.options[1]) {
+				rollbacks = 0;
+				sameFail = 0;
+				redStreak = 0;
+				lastSig = "";
+				state = addFailed(state, `step ${task.id}: ${why}; the user said: ${clip(answer, 120)}`);
+				persist();
+				return `[pi-micro ASKED THE USER] Step ${task.id} kept failing (${why}), so the harness asked the user. Their answer: ${answer}\nDo that now.`;
+			}
+		}
 		if (rollbacks >= MAX_ROLLBACKS) {
 			const res = applyOp(state, { op: "block", note: `harness: ${why} after ${rollbacks} rollbacks` } as AgendaOp);
 			state = addFailed(res.state, `step ${task?.id ?? "?"} given up: ${last}`);
@@ -487,6 +566,8 @@ export default function piMicro(pi: ExtensionAPI) {
 			if (text.split(/\s+/).length < 3) return;
 			state = setGoal(state, text);
 			resetFlow();
+			openPoints.clear();
+			baselineSha = "";
 			log("goal", { goal: state.goal.slice(0, 300) });
 		} else {
 			state = addInstruction(state, text);
@@ -500,6 +581,7 @@ export default function piMicro(pi: ExtensionAPI) {
 		unrunNudges = 0;
 		wantedChange = false;
 		idleCalls = 0;
+		finalReply = "";
 		trips = 0;
 		stalls = 0;
 		brevityTrips = 0;
@@ -607,7 +689,23 @@ export default function piMicro(pi: ExtensionAPI) {
 			};
 			const problem = briefProblem(draft.summary, draft.criteria, draft.check);
 			if (problem) throw new Error(`[pi-micro] Brief not accepted: ${problem}`);
-			if (ctx.hasUI) {
+			if (ctx.hasUI && on("plain")) {
+				const said = await confirmPlain(ctx, draft, signal);
+				if (said !== true) {
+					log("brief", { confirmed: false, corrected: !!said, plain: true });
+					return {
+						content: [
+							{
+								type: "text",
+								text: said
+									? `The user did not confirm the brief. ${said} If anything is still unclear, call ask (one question, 2-4 options); otherwise call brief again with the correction.`
+									: "The user did not confirm the brief. Find out what is wrong with ask (one question, 2-4 options), or stop and wait for the user.",
+							},
+						],
+						details: { confirmed: false },
+					};
+				}
+			} else if (ctx.hasUI) {
 				const choice = await ctx.ui.select(`pi-micro: is this what you want?\n\n${renderBrief(draft)}`, [...CONFIRM], { timeout: 600_000, signal });
 				if (choice !== CONFIRM[0]) {
 					const fix = choice === CONFIRM[1] ? await ctx.ui.input("What is wrong or missing?", "", { timeout: 600_000, signal }) : undefined;
@@ -636,6 +734,7 @@ export default function piMicro(pi: ExtensionAPI) {
 			if (on("gates") && on("rollback")) {
 				const cp = await checkpoint(sandboxExec, ctx.cwd, "pi-micro: baseline, before any change");
 				log("checkpoint", { sha: cp.sha, note: cp.note, baseline: true });
+				baselineSha = cp.sha ?? "";
 				if (cp.sha) lastSha = cp.sha;
 				if (cp.note.startsWith("checkpoint")) baseline = `\nGit baseline ${cp.note.replace(/^checkpoint /, "")}.`;
 			}
@@ -647,7 +746,7 @@ export default function piMicro(pi: ExtensionAPI) {
 						text:
 							`Brief ${draft.by === "user" ? "confirmed by the user" : "recorded (no user to confirm: your assumptions stand)"}.` +
 							(draft.decisions?.length ? `\nDECIDED BY THE USER:\n${draft.decisions.map((d) => `- ${d}`).join("\n")}` : "") +
-							(r ? `\nCHECK now: ${r.ok ? "passing" : `FAILING (exit ${r.code})\n${r.tail}`}` : "") +
+							(r ? `\nCHECK now: ${r.ok ? "passing" : `FAILING (exit ${r.code})\n${r.tail}${diagnosis(ctx.cwd, r)}`}` : "") +
 							baseline +
 							(now ? `\nNEXT: ${phaseLine(now, state, facts(), ctx.hasUI)}` : ""),
 					},
@@ -661,26 +760,55 @@ export default function piMicro(pi: ExtensionAPI) {
 		name: "ask",
 		label: "Ask",
 		description:
-			`Before the brief, ask the user ONE question about one open slot (${SLOTS.map((s) => `${s}: ${SLOT_HINT[s]}`).join("; ")}). ` +
-			"Give 2-4 short concrete options; the user picks one, lets you decide, or types their own. Only ask what changes what you build.",
-		promptSnippet: "ask: one multiple-choice question to the user, before the brief",
+			`Ask the user ONE question when you are unsure what they want, before the brief or later while working, instead of guessing (${SLOTS.map((s) => `${s}: ${SLOT_HINT[s]}`).join("; ")}). ` +
+			"Give 2-4 short concrete options in your own technical terms: the harness asks the user in plain words and brings back their decision. Only ask what changes the result.",
+		promptSnippet: "ask: one multiple-choice question to the user when unsure (they answer in plain words)",
 		parameters: Type.Object({
 			slot: StringEnum(SLOTS, { description: "The open point this question settles" }),
 			question: Type.String({ description: "One plain question, at most 30 words" }),
 			options: Type.Array(Type.String(), { description: "2-4 short concrete choices" }),
 		}),
 		async execute(_id, params, signal, _onUpdate, ctx) {
-			if (!ctx.hasUI) throw new Error("[pi-micro] Nobody can answer in this run: put the open point in the brief's assumptions and call brief.");
-			if (state.brief) throw new Error("[pi-micro] The brief is recorded already: questions come before it.");
-			const answers = state.answers ?? [];
 			const question = String(params.question ?? "").trim();
+			if (!ctx.hasUI) {
+				if (question) openPoints.add(`question for the user: ${clip(question, 160)}`);
+				throw new Error(
+					state.brief
+						? "[pi-micro] Nobody can answer in this run: take the option that changes the least, and name it in your final answer."
+						: "[pi-micro] Nobody can answer in this run: put the open point in the brief's assumptions and call brief.",
+				);
+			}
+			const later = !!state.brief; // asked while working: the user's decision joins the brief
+			const answers = state.answers ?? [];
 			const options = (Array.isArray(params.options) ? params.options : []).map((o) => String(o).trim()).filter(Boolean);
-			const problem = askProblem(question, options, answers, String(params.slot));
+			const problem =
+				later && laterAsks >= MAX_ASKS
+					? `${MAX_ASKS} questions were asked while working already: decide yourself and say which in your final answer.`
+					: askProblem(question, options, later ? [] : answers, String(params.slot));
 			if (problem) throw new Error(`[pi-micro] Not asked: ${problem}`);
-			const choice = await ctx.ui.select(question, [...options, ...ASK_EXTRA], { timeout: 600_000, signal });
-			const typed = choice === ASK_EXTRA[1] ? (await ctx.ui.input(question, "", { timeout: 600_000, signal }))?.trim() : undefined;
-			const answer = typed || (choice && choice !== ASK_EXTRA[1] ? choice : ASK_EXTRA[0]);
+			let answer: string;
+			let said = "";
+			if (on("plain")) {
+				// A side conversation in plain words, in fresh contexts: only its outcome comes back here.
+				const out = await sideChat(sideLLM(ctx, signal), sideUI(ctx, signal), { question, options }, state.goal);
+				answer = out.decision && !out.delegated ? out.decision : ASK_EXTRA[0];
+				said = out.said.join(" / ");
+				log("ask_plain", { rounds: out.rounds, confirmed: out.confirmed, delegated: out.delegated, jargon: Number(out.share.toFixed(3)) });
+			} else {
+				const choice = await ctx.ui.select(question, [...options, ...ASK_EXTRA], { timeout: 600_000, signal });
+				const typed = choice === ASK_EXTRA[1] ? (await ctx.ui.input(question, "", { timeout: 600_000, signal }))?.trim() : undefined;
+				answer = typed || (choice && choice !== ASK_EXTRA[1] ? choice : ASK_EXTRA[0]);
+			}
 			const slot = params.slot as Slot;
+			const own = said && said !== answer ? ` (The user's own words: «${said}».)` : "";
+			if (later && state.brief) {
+				laterAsks++;
+				state = { ...state, brief: { ...state.brief, decisions: [...(state.brief.decisions ?? []), `${slot}: ${question} -> ${answer}`] } };
+				persist();
+				log("ask", { slot, later: true, decide: answer === ASK_EXTRA[0] });
+				const decide = answer === ASK_EXTRA[0] ? " Take the simplest option and say which in your final answer." : "";
+				return { content: [{ type: "text", text: `Answer (${slot}): ${answer}.${own}${decide} Continue.` }], details: { slot, answer } };
+			}
 			state = { ...state, answers: [...answers, { slot, question, answer }] };
 			persist();
 			log("ask", { slot, n: state.answers?.length ?? 0, decide: answer === ASK_EXTRA[0] });
@@ -691,7 +819,7 @@ export default function piMicro(pi: ExtensionAPI) {
 					{
 						type: "text",
 						text:
-							`Answer (${slot}): ${answer}.` +
+							`Answer (${slot}): ${answer}.${own}` +
 							(answer === ASK_EXTRA[0] ? " Take the simplest option and write it in the brief's assumptions." : "") +
 							(full
 								? " Every open point is settled: call brief now."
@@ -811,16 +939,58 @@ export default function piMicro(pi: ExtensionAPI) {
 	});
 
 	/** A fresh-context answer from one prompt (scout, research): the main context only sees what comes back. */
-	async function freshAnswer(ctx: ExtensionContext, prompt: string, signal: AbortSignal | undefined): Promise<string> {
+	async function freshAnswer(ctx: ExtensionContext, prompt: string, signal: AbortSignal | undefined, thinkTokens = 0): Promise<string> {
 		if (!ctx.model) return "";
 		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
 		if (!auth.ok) return "";
 		const res = await complete(
 			ctx.model,
 			{ messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] },
-			{ apiKey: auth.apiKey, headers: auth.headers, maxTokens: 1500, signal },
+			{ apiKey: auth.apiKey, headers: auth.headers, maxTokens: 1500, signal, ...(thinkTokens ? { onPayload: (p: unknown) => withThinkingCap(ctx.model, p, thinkTokens) } : {}) },
 		);
 		return textOf(res.content).trim();
+	}
+
+	/** The plain-language side chat's model calls: fresh contexts, thinking capped hard. */
+	function sideLLM(ctx: ExtensionContext, signal: AbortSignal | undefined): SideLLM {
+		return (prompt) => freshAnswer(ctx, prompt, signal, SIDE_THINK);
+	}
+
+	function sideUI(ctx: ExtensionContext, signal: AbortSignal | undefined): SideUI {
+		return {
+			select: (title, options) => ctx.ui.select(title, options, { timeout: 600_000, signal }),
+			input: (title) => ctx.ui.input(title, "", { timeout: 600_000, signal }),
+		};
+	}
+
+	/** The brief in plain words, written from the brief alone: true = confirmed, a string = the correction, translated. */
+	async function confirmPlain(ctx: ExtensionContext, draft: Brief, signal: AbortSignal | undefined): Promise<true | string | undefined> {
+		const llm = sideLLM(ctx, signal);
+		const ui = sideUI(ctx, signal);
+		for (let simpler = 0; ; simpler++) {
+			const plain = await plainBrief(llm, draft, state.goal, simpler > 0);
+			log("plain", { what: "brief", jargon: Number(plain.share.toFixed(3)) });
+			const choice = await ui.select(plain.text, [...BRIEF_PLAIN]);
+			if (choice === BRIEF_PLAIN[0]) return true;
+			if (choice === BRIEF_PLAIN[2] && simpler < 2) continue;
+			if (choice === undefined) return undefined;
+			const fix = ((await ui.input("What should be different? Say it in your own words.")) ?? "").trim();
+			if (!fix) return undefined;
+			const meant = await translateCorrection(llm, renderBrief(draft), fix, state.goal);
+			return `Their correction, in their words: «${fix}».${meant ? ` In technical terms: ${meant}` : ""}`;
+		}
+	}
+
+	/** The run's last message said again in plain words, for a user who does not program (shown; nothing runs). */
+	async function showPlain(ctx: ExtensionContext, message: string): Promise<void> {
+		try {
+			const notDone = [...openPoints].filter((p) => !p.startsWith("unsure")).slice(0, 5);
+			const plain = await plainMessage(sideLLM(ctx, undefined), message, state.goal, notDone);
+			log("plain", { what: "reply", jargon: Number(plain.share.toFixed(3)) });
+			if (plain.text && ctx.isIdle()) pi.sendMessage({ customType: "pi-micro-plain", content: `In plain words: ${plain.text}`, display: true });
+		} catch (e) {
+			log("plain_failed", { error: String(e).slice(0, 200) });
+		}
 	}
 
 	pi.registerTool({
@@ -981,6 +1151,14 @@ export default function piMicro(pi: ExtensionAPI) {
 			return { messages: messages as never };
 		}
 		const now = phase();
+		// Unsure what the user wants? With a user there it is asked, not guessed (once per reply); headless it is recorded.
+		if (on("ask") && now && now !== "done" && last && last !== hedgeSeen) {
+			hedgeSeen = last;
+			const h = hedgeIn(textOf(last.content));
+			if (h && ctx.hasUI) parts.push(`[pi-micro ask] You wrote «${h}». Do not guess what the user wants: call ask with that question and 2-4 options (the user answers in plain words).`);
+			else if (h) openPoints.add(`unsure: ${h}`);
+		}
+		if (ctx.hasUI && laterAsks && state.brief?.decisions?.length) parts.push(`DECIDED BY THE USER while working: ${state.brief.decisions.slice(-laterAsks).join(" | ")}`);
 		// Where the request most likely lives, measured once per goal: a weak model starts reading there.
 		if (on("index") && (now === "understand" || now === "plan")) {
 			if (localized.goal !== state.goal) {
@@ -1234,6 +1412,7 @@ export default function piMicro(pi: ExtensionAPI) {
 			}
 		}
 		const withExtra = () => (extra.length ? ({ content: [...(event.content as never[]), ...extra] } as never) : undefined);
+		if (changed && on("finish") && (before === "review" || before === "done")) lastGaps = await finishGaps(ctx.cwd);
 		if (!on("gates") || !gates.dirty || !state.brief?.check || !before || before === "understand" || before === "plan") return withExtra();
 		const paths = event.toolName === "bash" ? writeTargets(String(input.command ?? "")) : [String(input.path ?? "")];
 		if (paths.some((p) => isTestPath(p, state.brief?.check))) gates.stepTests = true;
@@ -1261,10 +1440,10 @@ export default function piMicro(pi: ExtensionAPI) {
 				const sig = failureSignature(r.tail);
 				sameFail = sig === lastSig ? sameFail + 1 : 1;
 				lastSig = sig;
-				if (on("rollback") && lastSha && (sameFail >= SAME_FAIL || redStreak >= RED_LIMIT)) rolled = await rollback(ctx.cwd, r);
+				if (on("rollback") && lastSha && (sameFail >= SAME_FAIL || redStreak >= RED_LIMIT)) rolled = await rollback(ctx.cwd, r, ctx);
 			}
 			const after = phase();
-			note = rolled || `CHECK FAILING (exit ${r.code}):\n${r.tail}${after && after !== before ? `\nNEXT: ${phaseLine(after, state, facts(), ctx.hasUI)}` : ""}`;
+			note = rolled || `CHECK FAILING (exit ${r.code}):\n${r.tail}${diagnosis(ctx.cwd, r)}${after && after !== before ? `\nNEXT: ${phaseLine(after, state, facts(), ctx.hasUI)}` : ""}`;
 		}
 		return { content: [...(event.content as never[]), ...extra, { type: "text", text: `\n[pi-micro] ${note}` }] as never };
 	});
@@ -1286,6 +1465,7 @@ export default function piMicro(pi: ExtensionAPI) {
 		}
 		if (now === "review") reviewed = true;
 		const reply = textOf(msg.content);
+		finalReply = reply;
 		const questions = (reply.match(/\?/g) ?? []).length;
 		const native = nativeToolCall(reply) ?? nativeToolCall(thinkingOf(msg.content));
 		const asText = native ? null : textToolCall(reply);
@@ -1302,6 +1482,18 @@ export default function piMicro(pi: ExtensionAPI) {
 			else if (bad.length) {
 				log("claims_review", { n: bad.length });
 				nudge = `[pi-micro claims] Your answer cites what does not exist (the harness looked):\n${bad.map((b) => `- ${b}`).join("\n")}\nCheck each one against the files, then answer again.`;
+			} else if (on("finish") && !cannotNudged && cannotIn(reply)) {
+				// "Where it can't, it asks": an admission is never the end of the run.
+				cannotNudged = true;
+				const c = cannotIn(reply) ?? "";
+				openPoints.add(`not done: ${c}`);
+				nudge = ctx.hasUI
+					? `[pi-micro] You wrote «${c}». Do it now. If it really cannot be done, call ask: the user gets your question in plain words.`
+					: `[pi-micro] You wrote «${c}». Do it now. If it really cannot be done, end your answer with one line per missing piece: NOT DONE: <what>, because <why>.`;
+			} else if (on("finish") && !finishNudged && lastGaps.length) {
+				finishNudged = true;
+				for (const g of lastGaps) openPoints.add(`unfinished: ${g}`);
+				nudge = `[pi-micro FINISH] Not 100% done (the harness read your change since the baseline):\n${lastGaps.map((g) => `- ${g}`).join("\n")}\nFinish each one. If one cannot be done, say so plainly, and why.`;
 			}
 		} else if (now === "understand" && !wantedChange && !(ctx.hasUI && questions > 3)) {
 			// Nothing was attempted: an answered question is a finished request (print mode prints this reply).
@@ -1358,7 +1550,12 @@ export default function piMicro(pi: ExtensionAPI) {
 			else pi.events.emit(FOLLOW_UP, content); // the runner resumes the run with it
 			return;
 		}
-		if (!pendingGate) return;
+		if (!pendingGate) {
+			// A user who does not program gets the run's last message again in plain words when it was technical.
+			if (ctx.hasUI && on("plain") && finalReply && jargonShare(finalReply) > JARGON_MAX) void showPlain(ctx, finalReply);
+			finalReply = "";
+			return;
+		}
 		const nudge = pendingGate;
 		pendingGate = "";
 		// UI: the loop stopped before our turn_end follow-up was queued (handlers are not awaited).

@@ -12,6 +12,8 @@ export interface CheckResult {
 	/** The end of the output: what the model needs to see to act. */
 	tail: string;
 	ms: number;
+	/** The whole output (its last 100 kB), for reading where it failed. */
+	output?: string;
 }
 
 export type CheckRunner = (command: string, cwd: string, timeoutMs?: number) => Promise<CheckResult>;
@@ -36,7 +38,7 @@ export function summarize(code: number | null, output: string, ms: number, timeo
 	if (code === null) {
 		tail = `${tail}\n(stopped: no result after ${Math.round(timeoutMs / 1000)} s, so something waits forever: a server that never answers, a blocking read without a timeout, an endless loop. Give every socket and blocking wait in the tests a timeout; with pytest, \`-o faulthandler_timeout=10\` prints where each thread is stuck.)`.trim();
 	}
-	return { ok: code === 0, code, tail: tail || "(no output)", ms };
+	return { ok: code === 0, code, tail: tail || "(no output)", ms, output: output.slice(-100_000) };
 }
 
 /** Runs in the same sandbox as the model's own commands: no network, only the workspace writable. */

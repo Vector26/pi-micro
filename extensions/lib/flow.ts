@@ -44,7 +44,7 @@ const READ_ONLY = ["read", "bash", "grep", "find", "ls", "propose_action", "scou
 /** Tools the model is shown per phase (null: all). Fewer choices, fewer wrong turns. */
 export const TOOLS_FOR: Record<Phase, string[] | null> = {
 	understand: [...READ_ONLY, "ask", "brief", "clone"],
-	plan: [...READ_ONLY, "agenda", "brief", "clone"],
+	plan: [...READ_ONLY, "ask", "agenda", "brief", "clone"],
 	test: null,
 	build: null,
 	review: null,

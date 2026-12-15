@@ -85,6 +85,17 @@ rm -f "$idx"`;
 		.map(([s, p]) => [s, p]);
 }
 
+/** The change since checkpoint `sha` as a unified diff without context (private index, like changedSince). */
+export async function diffSince(exec: Exec, ws: string, sha: string): Promise<string | null> {
+	const script = `set -e
+idx="/tmp/pi-micro-index-$$"
+GIT_INDEX_FILE="$idx" git add -A
+GIT_INDEX_FILE="$idx" git diff --cached --no-renames --no-color -U0 "$1"
+rm -f "$idx"`;
+	const r = await exec(["bash", "-c", script, "diff", sha], ws, { timeoutMs: 60_000 });
+	return r.code === 0 ? r.stdout.toString("utf8") : null;
+}
+
 /**
  * Puts `files` back as they are in checkpoint `sha`: changed and deleted ones get the checkpoint's text,
  * new ones are removed. Reads blobs with `git show`, so the user's index and HEAD stay untouched.
