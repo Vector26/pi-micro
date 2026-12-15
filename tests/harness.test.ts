@@ -22,6 +22,33 @@ function recorder() {
 	return { views, step };
 }
 
+test("a step an earlier step already made work closes by naming the test that covers it (seen live: 30 minutes on a forced extra test)", async (t) => {
+	const check: CheckRunner = async (_c, dir) => {
+		const has = (f: string) => existsSync(join(dir, f));
+		if (!has("tests/test_tool.py")) return summarize(5, "no tests ran in 0.01s", 1);
+		if (!has("tool.py")) return summarize(1, "FAILED tests/test_tool.py::test_prints_twice\n1 failed", 1);
+		return summarize(0, "1 passed", 1);
+	};
+	const { session, faux, events } = await harness(t, { check, env: { PI_MICRO_OFF: "mutants" } });
+	const { views, step } = recorder();
+	faux.setResponses([
+		step(() => call("brief", BRIEF)),
+		step(() => call("agenda", { op: "plan", items: ["tool.py prints 1", "tool.py prints it twice"] })),
+		step(() => call("write", { path: "tests/test_tool.py", content: "def test_prints_twice():\n    assert True\n" })),
+		step(() => call("write", { path: "tool.py", content: "print(1)\nprint(1)\n" })),
+		step(() => call("agenda", { op: "done", note: "covered by test_made_up" })),
+		step(() => call("agenda", { op: "done", note: "covered by test_prints_twice" })),
+		step(() => say("C1: tool.py prints 1 twice; test_prints_twice passes.")),
+	]);
+	await session.prompt("Create tool.py that prints 1 twice, with tests");
+	await session.agent.waitForIdle();
+
+	assert.match(views[4], /Step 1 «tool\.py prints 1» is done \(closed by the harness\)[\s\S]*NEXT: STEP 2\/2 «tool\.py prints it twice» · TEST/);
+	assert.match(views[5], /Not closed: TEST comes first[\s\S]*name the test that covers it in note[\s\S]*no test file changed in this work defines the test your note names/);
+	assert.match(views[6], /REVIEW/, "named, existing, passing: the step closes");
+	assert.deepEqual(events().filter((e) => e.event === "step_covered").map((e) => e.tests), [["test_prints_twice"]]);
+});
+
 test("full path (headless): understand, plan, test first, build, the harness closes steps, review", async (t) => {
 	const check: CheckRunner = async (_c, dir) => {
 		const has = (f: string) => existsSync(join(dir, f));

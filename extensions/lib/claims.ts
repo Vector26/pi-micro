@@ -166,6 +166,16 @@ const PATH_RE = /(?<![\w./-])((?:[\w.-]+\/)*[\w.-]+\.(?:py|java|js|ts|go|rs|rb|k
 /** A test function's name, not a file name (tests/test_calc.py, test_calc.py). */
 const TEST_RE = /(?<![\w/.])(test_\w{3,}|test[A-Z]\w{3,})\b(?!\.\w)/g;
 
+/** Test function names a text mentions (test_x, testX). */
+export function testNames(text: string): string[] {
+	return [...new Set([...text.matchAll(TEST_RE)].map((m) => m[1]))];
+}
+
+/** The test names a text cites that one of `sources` defines (`def test_x(`, `void testX(`, `test_x(`). */
+export function testsDefined(text: string, sources: string[]): string[] {
+	return testNames(text).filter((n) => sources.some((src) => new RegExp(`\\b${n}\\s*\\(`).test(src)));
+}
+
 /**
  * What a reply cites that does not exist: missing files, lines past a file's end, test names found in no test file.
  * Bare file names are looked up anywhere in the workspace only when they contain no slash.

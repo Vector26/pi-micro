@@ -73,7 +73,7 @@ import {
 import { type CheckResult, type CheckRunner, checkTimeout, sandboxRunner } from "./lib/check.ts";
 import { changedSince, checkpoint, diffSince, type Exec, listCheckpoints, restoreFiles } from "./lib/checkpoint.ts";
 import { addLessons, type Knowledge, knowledgePath, knowledgePrompt, lessonsIn, readKnowledge, writeKnowledge } from "./lib/knowledge.ts";
-import { badCitations, missingRefs, refsNote, shownRuns, unsourcedUrls, wrongOutputs } from "./lib/claims.ts";
+import { badCitations, missingRefs, refsNote, shownRuns, testNames, testsDefined, unsourcedUrls, wrongOutputs } from "./lib/claims.ts";
 import {
 	buildIndex,
 	type CodeIndex,
@@ -645,12 +645,20 @@ export default function piMicro(pi: ExtensionAPI) {
 							"Make it pass first. If this step cannot be finished, close it with op=block and the reason.",
 					);
 				}
-				if (phase() === "test" && !gates.stepTests) {
+				// Seen on a real bug (iceberg-4774): step 1 already did what steps 2 and 3 planned. Told to write a test anyway,
+				// the model wrote a broken one and spent 30 minutes on it, where main closed in 13. A step an earlier step made
+				// work closes by naming the test that covers it: a test file changed in this work must define it, and the
+				// check passes (above).
+				const note = String(params.note ?? "");
+				const covering = phase() === "test" && !gates.stepTests ? await coveringTests(ctx.cwd, note) : [];
+				if (covering.length) log("step_covered", { tests: covering });
+				else if (phase() === "test" && !gates.stepTests) {
 					log("gate_block", { tool: "agenda", reason: "no test" });
 					throw new Error(
 						"[pi-micro gate] Not closed: TEST comes first. Write a test that fails until this step works; the harness closes the step when it passes. " +
-							"If an earlier step already made this work, write or extend a test for it anyway (it may pass at once), then close it with op=done. " +
-							"Only a step that truly cannot have a test is closed with op=block and the reason; a blocked step is reported to the user as not done.",
+							'If an earlier step already made this work, close it with op=done and name the test that covers it in note, e.g. note="covered by test_add_twice"' +
+							(testNames(note).length ? " (no test file changed in this work defines the test your note names)" : "") +
+							". Only a step that truly cannot have a test is closed with op=block and the reason; a blocked step is reported to the user as not done.",
 					);
 				}
 			}
@@ -1377,6 +1385,19 @@ export default function piMicro(pi: ExtensionAPI) {
 					? `${reason === BLANK ? "Ignore the blank space. " : ""}Do not start over: take the next action that reasoning points to now (one tool call). Keep any further reasoning short.`
 					: "Do not restart the same deliberation. Pick the single most likely next action and do it now (one tool call or a short answer). Keep any reasoning under 150 words.")
 		);
+	}
+
+	/** Tests a note names that a test file changed in this work defines: what closes a step an earlier step made work. */
+	async function coveringTests(cwd: string, note: string): Promise<string[]> {
+		if (!baselineSha || !testNames(note).length) return [];
+		const changed = (await changedSince(sandboxExec, cwd, baselineSha)) ?? [];
+		const sources = changed
+			.filter(([status, p]) => status !== "D" && isTestPath(p, state.brief?.check))
+			.flatMap(([, p]) => {
+				const file = workspaceFile(cwd, join(cwd, p));
+				return file ? [readFileSync(file, "utf8")] : [];
+			});
+		return testsDefined(note, sources);
 	}
 
 	// ---------------------------------------------------------------- gates
