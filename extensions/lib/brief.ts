@@ -80,6 +80,9 @@ export function proseWords(text: string): number {
 	return wordCount(text.replace(/```[\s\S]*?(?:```|$)/g, " "));
 }
 
+/** A command that runs tests: a test runner, or a script or target named for tests (test, spec, check, verify, tox, nox, bats). */
+const RUNS_TESTS = /test|spec|check|verify|tox|nox|bats/i;
+
 export function briefProblem(summary: string, criteria: string[], check: string): string | null {
 	const n = wordCount(summary);
 	if (n < 5) return "summary: restate the request in your own words (at most 100 words).";
@@ -92,6 +95,10 @@ export function briefProblem(summary: string, criteria: string[], check: string)
 	if (long >= 0) return `criterion ${long + 1} is longer than ${CRITERION_WORDS} words; one short testable line each.`;
 	if (!check.trim() || check.includes("\n") || check.length > 200) {
 		return "check: the single shell command that runs the project's tests (exit code 0 = passing), e.g. `python3 -m pytest -q`. The harness runs it to decide when a step is done.";
+	}
+	// Seen live: `python3 split.py 100 4 20` as the check passed whatever the code did, so every step closed on nothing.
+	if (!RUNS_TESTS.test(check)) {
+		return `check \`${check.trim()}\` runs the program, not tests: it passes whatever the program prints. Give the command that runs all the tests (exit code 0 = all pass), e.g. \`python3 -m pytest -q\`; a test can run the program and compare what it prints.`;
 	}
 	return null;
 }

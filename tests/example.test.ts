@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
-import { factsKept, parseText, usageOf } from "../extensions/lib/plain.ts";
+import { factsKept, JARGON_MAX, parseText, plainBrief, usageOf } from "../extensions/lib/plain.ts";
 import { call, fakeUI, harness, say, seen } from "./helpers.ts";
 
 test("plain rewrite: numbers keep their meaning (a 20% tip never becomes $20)", () => {
@@ -17,7 +17,7 @@ test("brief (UI, plain words): one example, then unusual situations in the user'
 	const ui = fakeUI({
 		input: (title: unknown) => {
 			inputs.push(String(title));
-			return /example/.test(String(title)) ? "I type: python3 shop.py add milk, then python3 shop.py list shows milk" : "It just says: not on the list";
+			return /Show me how/.test(String(title)) ? "I type: python3 shop.py add milk, then python3 shop.py list shows milk" : "It just says: not on the list";
 		},
 		select: (_t: unknown, options: unknown) => (options as string[])[0],
 	});
@@ -38,8 +38,8 @@ test("brief (UI, plain words): one example, then unusual situations in the user'
 	]);
 	await session.prompt("I want a small program to keep my shopping list");
 	await session.agent.waitForIdle();
-	assert.match(inputs[0], /Show me one example of how you would use it/);
-	assert.match(views[1], /the user gave an example of use, in their words: «I type: python3 shop\.py add milk[\s\S]*In technical terms: shop\.py CLI[\s\S]*call brief again/);
+	assert.match(inputs[0], /Show me how you would use it: for each thing you want to do/);
+	assert.match(views[1], /the user showed how they will use it, in their words: «I type: python3 shop\.py add milk[\s\S]*In technical terms: shop\.py CLI[\s\S]*call brief again/);
 	assert.match(inputs[1], /^What should happen if you take off something that is not on your list\?\n\(If it should show a message, tell me the exact words/);
 	assert.match(views[2], /the user settled unusual situations, in their words:\n- «What should happen if you take off something[^»]*» -> «It just says: not on the list»\nIn technical terms:\n- `python3 shop\.py remove tea`[^\n]*"not on the list"\nAdd one criterion for each/);
 	assert.match(views[3], /Brief confirmed by the user\.\nDECIDED BY THE USER:\n- done_when: an example of use and its result -> shop\.py CLI[\s\S]*- errors: an unusual situation -> `python3 shop\.py remove tea`/);
@@ -59,4 +59,25 @@ test("plain summary: a rewrite that opens by repeating the user's request loses 
 	assert.equal(parseText("My age calculator says I am 31 but I am 30. Can you fix it?\n\nI have fixed this! It now checks the day.", goal), "I have fixed this! It now checks the day.");
 	assert.equal(parseText("I have fixed your age calculator.", goal), "I have fixed your age calculator.");
 	assert.equal(parseText(goal, goal), null);
+});
+
+test("brief: a check that only runs the program is refused (it passes whatever the program prints)", async () => {
+	const { briefProblem } = await import("../extensions/lib/brief.ts");
+	const crit = ["a", "b"];
+	const sum = "A tool that splits a restaurant bill between friends.";
+	assert.match(briefProblem(sum, crit, "python3 split.py 100 4 20") ?? "", /runs the program, not tests/);
+	assert.match(briefProblem(sum, crit, "python3 shop.py list") ?? "", /runs the program, not tests/);
+	for (const ok of ["python3 -m pytest -q", "bash test_split.sh", "npm test", "node --test", "cargo test", "mvn -q verify", "make check", "go test ./...", "tox -q"]) {
+		assert.equal(briefProblem(sum, crit, ok), null, ok);
+	}
+});
+
+test("plain brief: when no rewrite is usable the person sees their own request, never the technical summary", async () => {
+	const goal = "Make me something that splits a restaurant bill between friends, with a tip.";
+	const brief = { summary: "A Python CLI script named `split.py` that takes total bill, number of people, and tip percentage as command-line arguments.", criteria: ["a", "b"] };
+	const replies = ["", "(Wait, the prompt says draft 2)", "So, for 7 friends and a $100 meal."];
+	const r = await plainBrief(async () => replies.shift() ?? "", brief, goal, false);
+	assert.equal(r.text, `So, I will make what you asked for: «${goal}». You will see it work before I call it done.`);
+	assert.deepEqual(r.tries, ["empty", "meta", "facts", "fallback"]);
+	assert.ok(r.share <= JARGON_MAX);
 });

@@ -708,7 +708,7 @@ export default function piMicro(pi: ExtensionAPI) {
 						content: [
 							{
 								type: "text",
-								text: `Before confirming, the user gave an example of use, in their words: «${words}».${meant ? ` In technical terms: ${meant}` : ""}\nMake the brief match it exactly (the same names, commands and outputs; one criterion for it), then call brief again.`,
+								text: `Before confirming, the user showed how they will use it, in their words: «${words}».${meant ? ` In technical terms: ${meant}` : ""}\nMake the brief match it exactly (the same names, commands and outputs; one criterion for each use), then call brief again.`,
 							},
 						],
 						details: { confirmed: false },
@@ -1027,7 +1027,7 @@ export default function piMicro(pi: ExtensionAPI) {
 		const ui = sideUI(ctx, signal);
 		for (let simpler = 0; ; simpler++) {
 			const plain = await plainBrief(llm, draft, state.goal, simpler > 0);
-			log("plain", { what: "brief", jargon: Number(plain.share.toFixed(3)) });
+			log("plain", { what: "brief", jargon: Number(plain.share.toFixed(3)), tries: plain.tries });
 			const choice = await ui.select(plain.text, [...BRIEF_PLAIN]);
 			if (choice === BRIEF_PLAIN[0]) return true;
 			if (choice === BRIEF_PLAIN[2] && simpler < 2) continue;
@@ -1045,7 +1045,7 @@ export default function piMicro(pi: ExtensionAPI) {
 			const notDone = [...openPoints].filter((p) => !p.startsWith("unsure")).slice(0, 5);
 			const plain = await plainMessage(sideLLM(ctx, undefined), message, state.goal, notDone);
 			const usage = usageOf(message);
-			log("plain", { what: "reply", jargon: Number(plain.share.toFixed(3)), usage: usage.length });
+			log("plain", { what: "reply", jargon: Number(plain.share.toFixed(3)), usage: usage.length, tries: plain.tries });
 			const how = usage.length ? `\n\n${USAGE_HEAD}\n${usage.map((c) => `  ${c}`).join("\n")}` : "";
 			if (plain.text && ctx.isIdle()) pi.sendMessage({ customType: "pi-micro-plain", content: `In plain words: ${plain.text}${how}`, display: true });
 		} catch (e) {

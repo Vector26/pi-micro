@@ -283,13 +283,39 @@ export function factsKept(source: string, text: string): boolean {
 	return true;
 }
 
-async function plainText(llm: SideLLM, prompt: (avoid: string[]) => string, fallback: string, source = fallback, echo = ""): Promise<{ text: string; share: number }> {
-	const r = await measured(llm, prompt, (raw) => {
-		const t = parseText(raw, echo);
-		return t && factsKept(source, t) ? t : null;
-	}, (t) => t, swapJargon);
+/**
+ * A rewrite measured for jargon. tries says what became of each attempt (empty, meta, facts, or its jargon share), so a
+ * fallback in front of the user can be explained from the log. The fallback is shown when no attempt was usable.
+ */
+async function plainText(
+	llm: SideLLM,
+	prompt: (avoid: string[]) => string,
+	fallback: string,
+	source = fallback,
+	echo = "",
+): Promise<{ text: string; share: number; tries: string[] }> {
+	const tries: string[] = [];
+	const r = await measured(
+		async (p) => {
+			try {
+				return await llm(p);
+			} catch (e) {
+				tries.push(`error ${String(e).slice(0, 60)}`);
+				throw e;
+			}
+		},
+		prompt,
+		(raw) => {
+			const t = parseText(raw, echo);
+			const why = !raw.trim() ? "empty" : !t ? "meta" : !factsKept(source, t) ? "facts" : "";
+			tries.push(why || `jargon ${jargonShare(t ?? "").toFixed(3)}`);
+			return why ? null : t;
+		},
+		(t) => t,
+		swapJargon,
+	);
 	const text = r?.value ?? swapJargon(fallback);
-	return { text, share: r?.share ?? jargonShare(text) };
+	return { text, share: r?.share ?? jargonShare(text), tries: r ? tries : [...tries, "fallback"] };
 }
 
 /** The brief, said in plain words (written from the brief alone), for the user to confirm. */
@@ -307,7 +333,8 @@ export function plainBrief(llm: SideLLM, brief: { summary: string; criteria: str
 				simpler ? "They found your last version hard: much simpler, at most 70 words." : "At most 90 words.",
 				'Start with "So," and reply with that text only.',
 			].join("\n") + avoidLine(avoid),
-		brief.summary,
+		// No usable rewrite: the person's own request, not the developer's technical summary.
+		`So, I will make what you asked for: «${goal}». You will see it work before I call it done.`,
 		[goal, brief.summary, ...brief.criteria, ...(brief.decisions ?? [])].join("\n"),
 	);
 }
@@ -324,17 +351,17 @@ export function plainMessage(llm: SideLLM, message: string, goal: string, notDon
 				`Rewrite it for them: what is done, what they can do now, ${notDone.length ? "what is not finished, " : ""}and keep every question it asks. ${RULES}`,
 				"At most 80 words. Reply with that text only.",
 			].join("\n") + avoidLine(avoid),
-		message,
+		`I worked on what you asked for: «${goal}».${notDone.length ? " Some parts are not finished yet." : ""}`,
 		[goal, message, ...notDone].join("\n"),
 		goal,
 	);
 }
 
-export const EXAMPLE_QUESTION = "Show me one example of how you would use it: what you would type or do, and what you expect to see.";
+export const EXAMPLE_QUESTION = "Show me how you would use it: for each thing you want to do, what you would type or do, and what you expect to see.";
 
 /** The user's example of use, as the technical acceptance check it means ("" when it could not be translated). */
 export async function exampleOf(llm: SideLLM, goal: string, words: string): Promise<string> {
-	const raw = await llm(translatePrompt({ question: "Give one concrete example of use and the exact result you expect.", options: [] }, goal, [[EXAMPLE_QUESTION, words]])).catch(() => "");
+	const raw = await llm(translatePrompt({ question: "Give a concrete example of each use and the exact result you expect.", options: [] }, goal, [[EXAMPLE_QUESTION, words]])).catch(() => "");
 	return parseTranslation(raw)?.decision ?? "";
 }
 
