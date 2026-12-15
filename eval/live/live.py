@@ -17,9 +17,9 @@ RUN_TIMEOUT_S = 2400
 USER_TURNS = 3
 
 
-def user_llm(prompt, max_tokens=400):
+def user_llm(prompt, max_tokens=2000):
     body = json.dumps({"model": MODEL, "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens,
-                       "temperature": 0.3, "thinking_budget_tokens": 256}).encode()
+                       "temperature": 0.3, "thinking_budget_tokens": 1024}).encode()
     req = urllib.request.Request(LLM, body, {"content-type": "application/json"})
     with urllib.request.urlopen(req, timeout=300) as r:
         return (json.load(r)["choices"][0]["message"].get("content") or "").strip()

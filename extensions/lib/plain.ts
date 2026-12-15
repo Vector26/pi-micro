@@ -250,8 +250,35 @@ function parseText(raw: string): string | null {
 	return t && !META.test(t) ? t.slice(0, 900) : null;
 }
 
-async function plainText(llm: SideLLM, prompt: (avoid: string[]) => string, fallback: string): Promise<{ text: string; share: number }> {
-	const r = await measured(llm, prompt, parseText, (t) => t, swapJargon);
+const NUM = /([$€£₹]?)(\d+(?:[.,]\d+)?)(\s?%|\s?percent\b)?/gi;
+
+/**
+ * Numbers in a rewrite must be the source's, with the same kind: every number it shows appears in the source,
+ * and a percentage stays a percentage, an amount an amount (seen live: "a 20% tip" became "a $20 tip").
+ */
+export function factsKept(source: string, text: string): boolean {
+	const kinds = new Map<string, Set<string>>();
+	for (const m of source.matchAll(NUM)) {
+		const v = String(Number(m[2].replace(",", ".")));
+		if (!kinds.has(v)) kinds.set(v, new Set());
+		kinds.get(v)?.add(m[3] ? "%" : m[1] ? "$" : "");
+	}
+	for (const m of text.matchAll(NUM)) {
+		const v = String(Number(m[2].replace(",", ".")));
+		const k = kinds.get(v);
+		if (!k) return false;
+		const kind = m[3] ? "%" : m[1] ? "$" : "";
+		if (kind === "%" && !k.has("%")) return false;
+		if (kind === "$" && k.has("%") && !k.has("$")) return false;
+	}
+	return true;
+}
+
+async function plainText(llm: SideLLM, prompt: (avoid: string[]) => string, fallback: string, source = fallback): Promise<{ text: string; share: number }> {
+	const r = await measured(llm, prompt, (raw) => {
+		const t = parseText(raw);
+		return t && factsKept(source, t) ? t : null;
+	}, (t) => t, swapJargon);
 	const text = r?.value ?? swapJargon(fallback);
 	return { text, share: r?.share ?? jargonShare(text) };
 }
@@ -272,6 +299,7 @@ export function plainBrief(llm: SideLLM, brief: { summary: string; criteria: str
 				'Start with "So," and reply with that text only.',
 			].join("\n") + avoidLine(avoid),
 		brief.summary,
+		[goal, brief.summary, ...brief.criteria, ...(brief.decisions ?? [])].join("\n"),
 	);
 }
 
@@ -288,7 +316,16 @@ export function plainMessage(llm: SideLLM, message: string, goal: string, notDon
 				"At most 80 words. Reply with that text only.",
 			].join("\n") + avoidLine(avoid),
 		message,
+		[goal, message, ...notDone].join("\n"),
 	);
+}
+
+export const EXAMPLE_QUESTION = "Show me one example of how you would use it: what you would type or do, and what you expect to see.";
+
+/** The user's example of use, as the technical acceptance check it means ("" when it could not be translated). */
+export async function exampleOf(llm: SideLLM, goal: string, words: string): Promise<string> {
+	const raw = await llm(translatePrompt({ question: "Give one concrete example of use and the exact result you expect.", options: [] }, goal, [[EXAMPLE_QUESTION, words]])).catch(() => "");
+	return parseTranslation(raw)?.decision ?? "";
 }
 
 /** A correction in the user's words, as the technical change it means ("" when it could not be translated). */
@@ -369,7 +406,7 @@ export async function sideChat(llm: SideLLM, ui: SideUI, q: TechQuestion, goal: 
 		}
 		// Teach-back, written from the technical decision alone.
 		for (let tries = 0; ; tries++) {
-			const back = await plainText(llm, (avoid) => teachPrompt(decision, goal, tries > 0, avoid), `So, ${decision}`);
+			const back = await plainText(llm, (avoid) => teachPrompt(decision, goal, tries > 0, avoid), `So, ${decision}`, `${goal}\n${decision}`);
 			out.share = Math.max(out.share, back.share);
 			const choice = await ui.select(back.text, [...TEACH]);
 			if (choice === TEACH[0]) return { ...out, decision, confirmed: true };

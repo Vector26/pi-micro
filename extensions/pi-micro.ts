@@ -90,7 +90,7 @@ import {
 } from "./lib/index.ts";
 import { cannotIn, hedgeIn, unfinished } from "./lib/finish.ts";
 import { mutantBlock, survivors } from "./lib/mutate.ts";
-import { BRIEF_PLAIN, JARGON_MAX, jargonShare, plainBrief, plainMessage, type SideLLM, type SideUI, sideChat, translateCorrection } from "./lib/plain.ts";
+import { BRIEF_PLAIN, EXAMPLE_QUESTION, exampleOf, JARGON_MAX, jargonShare, plainBrief, plainMessage, type SideLLM, type SideUI, sideChat, translateCorrection } from "./lib/plain.ts";
 import { envProblem, frames, whereBlock } from "./lib/trace.ts";
 import { runInSandbox, workspaceFile } from "./lib/sandbox.ts";
 import { scoutProblem, scoutPrompt, searchHits } from "./lib/scout.ts";
@@ -269,6 +269,7 @@ export default function piMicro(pi: ExtensionAPI) {
 	let cannotNudged = false;
 	let finishNudged = false;
 	let laterAsks = 0;
+	let exampleAsked = false; // per goal: the user was asked for one concrete example before the brief
 	let finalReply = "";
 	const stuckAsked = new Set<string>();
 
@@ -568,6 +569,7 @@ export default function piMicro(pi: ExtensionAPI) {
 			resetFlow();
 			openPoints.clear();
 			baselineSha = "";
+			exampleAsked = false;
 			log("goal", { goal: state.goal.slice(0, 300) });
 		} else {
 			state = addInstruction(state, text);
@@ -689,6 +691,28 @@ export default function piMicro(pi: ExtensionAPI) {
 			};
 			const problem = briefProblem(draft.summary, draft.criteria, draft.check);
 			if (problem) throw new Error(`[pi-micro] Brief not accepted: ${problem}`);
+			// A user who does not program confirms a plan by its gist; the exact use (names, commands, outputs) only comes
+			// from an example in their own words. Asked once per goal, before the first brief, unless they gave one already.
+			if (ctx.hasUI && on("plain") && !exampleAsked && !(state.answers ?? []).some((a) => a.slot === "done_when")) {
+				exampleAsked = true;
+				const words = ((await ctx.ui.input(EXAMPLE_QUESTION, "", { timeout: 600_000, signal })) ?? "").trim();
+				if (words) {
+					const meant = await exampleOf(sideLLM(ctx, signal), state.goal, words);
+					const answer = meant || `the user's example: ${words}`;
+					state = { ...state, answers: [...(state.answers ?? []), { slot: "done_when", question: "an example of use and its result", answer }] };
+					persist();
+					log("example", { translated: !!meant });
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Before confirming, the user gave an example of use, in their words: «${words}».${meant ? ` In technical terms: ${meant}` : ""}\nMake the brief match it exactly (the same names, commands and outputs; one criterion for it), then call brief again.`,
+							},
+						],
+						details: { confirmed: false },
+					};
+				}
+			}
 			if (ctx.hasUI && on("plain")) {
 				const said = await confirmPlain(ctx, draft, signal);
 				if (said !== true) {
