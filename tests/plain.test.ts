@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
-import { cannotIn, hedgeIn, unfinished } from "../extensions/lib/finish.ts";
+import { cannotIn, hedgeIn, rewordedErrors, unfinished } from "../extensions/lib/finish.ts";
 import { JARGON_MAX, jargonShare, jargonWords, sideChat, swapJargon, TEACH } from "../extensions/lib/plain.ts";
 import { envProblem, frames, whereBlock } from "../extensions/lib/trace.ts";
 import { call, fakeUI, harness, say, seen } from "./helpers.ts";
@@ -152,4 +152,35 @@ test("ask (UI, plain words): the user sees an everyday question; the model gets 
 	assert.match(titles[0], /^Where should your to-do list be kept\? \| In a simple file next to the program \/ In a small database \/ I'm not sure: you choose/);
 	assert.match(views[1], /Answer \(interface\): tasks\.json in the cwd\. \(The user's own words: «In a simple file next to the program»\.\)/);
 	assert.ok(events().some((e) => e.event === "ask_plain" && e.confirmed === true && e.jargon <= JARGON_MAX));
+});
+
+test("finish: a new error worded differently from an existing one for the same kind of case is flagged (seen on iceberg-4748)", () => {
+	const file = [
+		"def update_column(self, path):",
+		"    if field.field_id in self._deletes:",
+		'        raise ValueError(f"Cannot update a column that will be deleted: {name}")',
+		"    if deleted_parent:",
+		'        raise ValueError(f"Cannot update a column under a deleted parent: {path}")',
+		"    if not default:",
+		'        raise ValueError(f"Cannot update a column without a default value: {path}")',
+		"    if again:",
+		'        raise ValueError(f"Cannot update a column that will be deleted: {path}")',
+	].join("\n");
+	const diff = [
+		"diff --git a/pyiceberg/schema.py b/pyiceberg/schema.py",
+		"--- a/pyiceberg/schema.py",
+		"+++ b/pyiceberg/schema.py",
+		"@@ -3,0 +4,6 @@",
+		"+    if deleted_parent:",
+		'+        raise ValueError(f"Cannot update a column under a deleted parent: {path}")',
+		"+    if not default:",
+		'+        raise ValueError(f"Cannot update a column without a default value: {path}")',
+		"+    if again:",
+		'+        raise ValueError(f"Cannot update a column that will be deleted: {path}")',
+	].join("\n");
+	const out = rewordedErrors(diff, () => file);
+	assert.equal(out.length, 1, out.join("\n"));
+	assert.match(out[0], /^pyiceberg\/schema\.py:5 words an error differently from line 3[^«]*«Cannot update a column under a deleted parent: \{path\}» vs «Cannot update a column that will be deleted: \{name\}»/);
+	const testDiff = diff.replaceAll("pyiceberg/schema.py", "tests/test_schema.py");
+	assert.deepEqual(rewordedErrors(testDiff, () => file), [], "tests are not checked");
 });

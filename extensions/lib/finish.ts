@@ -69,6 +69,46 @@ export function unfinished(diff: string, check = ""): string[] {
 	return out.slice(0, 12);
 }
 
+/** The text of an error a line raises or throws: `raise ValueError(f"...")`, `throw new Error("...")`. */
+const RAISED = /\b(?:raise|throw\s+new)\s+[\w.]+\(\s*f?(["'`])((?:(?!\1).){8,}?)\1/;
+const words = (message: string): string[] => message.toLowerCase().replace(/\$?\{[^}]*\}/g, " ").match(/[a-z]+/g) ?? [];
+
+/** Same opening (3+ words) and a later word in common, but not the same words: one kind of case, worded twice. */
+function reworded(a: string, b: string): boolean {
+	const x = words(a);
+	const y = words(b);
+	if (x.join(" ") === y.join(" ")) return false;
+	let k = 0;
+	while (k < Math.min(x.length, y.length) && x[k] === y[k]) k++;
+	const rest = new Set(y.slice(k).filter((w) => w.length >= 4));
+	return k >= 3 && x.slice(k).some((w) => w.length >= 4 && rest.has(w));
+}
+
+/**
+ * New error messages worded differently from an existing one for a similar case in the same file. Seen on a real
+ * bug (iceberg-4748): the fix raised «Cannot update a column under a deleted parent» where the file already said
+ * «Cannot update a column that will be deleted» for the same case, and the project's test matched the existing words.
+ */
+export function rewordedErrors(diff: string, read: (path: string) => string | null, check = ""): string[] {
+	const out: string[] = [];
+	for (const f of parseDiff(diff)) {
+		if (f.deleted || !isCodePath(f.path) || isTestPath(f.path, check)) continue;
+		const text = read(f.path);
+		if (!text) continue;
+		const added = new Set(f.added.map(([n]) => n));
+		const existing = text
+			.split("\n")
+			.map((line, i) => [i + 1, RAISED.exec(line)?.[2]] as const)
+			.filter((e): e is readonly [number, string] => !!e[1] && !added.has(e[0]));
+		for (const [n, line] of f.added) {
+			const mine = RAISED.exec(line)?.[2];
+			const old = mine && existing.find(([, e]) => reworded(mine, e));
+			if (old) out.push(`${f.path}:${n} words an error differently from line ${old[0]}, for what looks like the same kind of case: «${mine}» vs «${old[1]}». Code and tests may match the existing words: reuse them unless the case differs`);
+		}
+	}
+	return out.slice(0, 4);
+}
+
 const HEDGE =
 	/\b(?:i(?:'m| am) not (?:sure|certain)|not (?:sure|clear) (?:whether|if|what|how|which|why)|unclear (?:whether|if|what|how|which)|i(?:'ll| will) assume|assuming (?:that|the user|they)|i guess|(?:it is|it's) ambiguous|(?:is|are|was|were)(?:n't| not) specified|i don'?t know (?:whether|if|what|how|which))\b/i;
 const CANNOT =

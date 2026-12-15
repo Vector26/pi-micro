@@ -89,7 +89,7 @@ import {
 	searchIndex,
 	usesOf,
 } from "./lib/index.ts";
-import { cannotIn, hedgeIn, unfinished } from "./lib/finish.ts";
+import { cannotIn, hedgeIn, rewordedErrors, unfinished } from "./lib/finish.ts";
 import { mutantBlock, survivors } from "./lib/mutate.ts";
 import { BRIEF_PLAIN, CASE_HINT, casesOf, EXAMPLE_QUESTION, exampleOf, JARGON_MAX, jargonShare, plainBrief, plainCases, plainMessage, USAGE_HEAD, usageOf, type SideLLM, type SideUI, sideChat, translateCorrection } from "./lib/plain.ts";
 import { envProblem, frames, whereBlock } from "./lib/trace.ts";
@@ -395,7 +395,11 @@ export default function piMicro(pi: ExtensionAPI) {
 			.filter((i) => i.status === "blocked")
 			.map((i) => `step ${i.id} «${clip(i.text, 60)}» was given up${i.note ? `: ${clip(i.note, 80)}` : ""}`);
 		const diff = baselineSha ? await diffSince(sandboxExec, cwd, baselineSha) : null;
-		return [...blocked, ...(diff ? unfinished(diff, state.brief?.check ?? "") : [])];
+		const read = (p: string) => {
+			const file = workspaceFile(cwd, join(cwd, p));
+			return file ? readFileSync(file, "utf8") : null;
+		};
+		return [...blocked, ...(diff ? [...unfinished(diff, state.brief?.check ?? ""), ...rewordedErrors(diff, read, state.brief?.check ?? "")] : [])];
 	}
 
 	function finishBlock(gaps: string[]): string {
