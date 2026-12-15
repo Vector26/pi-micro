@@ -90,7 +90,7 @@ import {
 } from "./lib/index.ts";
 import { cannotIn, hedgeIn, unfinished } from "./lib/finish.ts";
 import { mutantBlock, survivors } from "./lib/mutate.ts";
-import { BRIEF_PLAIN, EXAMPLE_QUESTION, exampleOf, JARGON_MAX, jargonShare, plainBrief, plainMessage, type SideLLM, type SideUI, sideChat, translateCorrection } from "./lib/plain.ts";
+import { BRIEF_PLAIN, CASE_HINT, casesOf, EXAMPLE_QUESTION, exampleOf, JARGON_MAX, jargonShare, plainBrief, plainCases, plainMessage, USAGE_HEAD, usageOf, type SideLLM, type SideUI, sideChat, translateCorrection } from "./lib/plain.ts";
 import { envProblem, frames, whereBlock } from "./lib/trace.ts";
 import { runInSandbox, workspaceFile } from "./lib/sandbox.ts";
 import { scoutProblem, scoutPrompt, searchHits } from "./lib/scout.ts";
@@ -270,6 +270,7 @@ export default function piMicro(pi: ExtensionAPI) {
 	let finishNudged = false;
 	let laterAsks = 0;
 	let exampleAsked = false; // per goal: the user was asked for one concrete example before the brief
+	let casesAsked = false; // per goal: the user was asked about unusual situations before the brief
 	let finalReply = "";
 	const stuckAsked = new Set<string>();
 
@@ -570,6 +571,7 @@ export default function piMicro(pi: ExtensionAPI) {
 			openPoints.clear();
 			baselineSha = "";
 			exampleAsked = false;
+			casesAsked = false;
 			log("goal", { goal: state.goal.slice(0, 300) });
 		} else {
 			state = addInstruction(state, text);
@@ -707,6 +709,38 @@ export default function piMicro(pi: ExtensionAPI) {
 							{
 								type: "text",
 								text: `Before confirming, the user gave an example of use, in their words: «${words}».${meant ? ` In technical terms: ${meant}` : ""}\nMake the brief match it exactly (the same names, commands and outputs; one criterion for it), then call brief again.`,
+							},
+						],
+						details: { confirmed: false },
+					};
+				}
+			}
+			// Unusual situations (wrong input, missing, twice, zero): the user decides what it does and the exact words it shows.
+			if (ctx.hasUI && on("plain") && !casesAsked) {
+				casesAsked = true;
+				const llm = sideLLM(ctx, signal);
+				const questions = await plainCases(llm, state.goal, [draft.summary, ...draft.criteria].join(" "));
+				const talk: [string, string][] = [];
+				for (const q of questions) {
+					const said = ((await ctx.ui.input(`${q}\n${CASE_HINT}`, "", { timeout: 600_000, signal })) ?? "").trim();
+					if (said) talk.push([q, said]);
+				}
+				const cases = talk.length ? await casesOf(llm, state.goal, talk) : [];
+				log("cases", { asked: questions.length, answered: talk.length, criteria: cases.length });
+				if (cases.length) {
+					state = {
+						...state,
+						answers: [...(state.answers ?? []), ...cases.map((c) => ({ slot: "errors" as const, question: "an unusual situation", answer: c }))],
+					};
+					persist();
+					return {
+						content: [
+							{
+								type: "text",
+								text:
+									`Before confirming, the user settled unusual situations, in their words:\n${talk.map(([q, a]) => `- «${q}» -> «${a}»`).join("\n")}\n` +
+									`In technical terms:\n${cases.map((c) => `- ${c}`).join("\n")}\n` +
+									"Add one criterion for each (any text it shows exactly as quoted), then call brief again.",
 							},
 						],
 						details: { confirmed: false },
@@ -1010,8 +1044,10 @@ export default function piMicro(pi: ExtensionAPI) {
 		try {
 			const notDone = [...openPoints].filter((p) => !p.startsWith("unsure")).slice(0, 5);
 			const plain = await plainMessage(sideLLM(ctx, undefined), message, state.goal, notDone);
-			log("plain", { what: "reply", jargon: Number(plain.share.toFixed(3)) });
-			if (plain.text && ctx.isIdle()) pi.sendMessage({ customType: "pi-micro-plain", content: `In plain words: ${plain.text}`, display: true });
+			const usage = usageOf(message);
+			log("plain", { what: "reply", jargon: Number(plain.share.toFixed(3)), usage: usage.length });
+			const how = usage.length ? `\n\n${USAGE_HEAD}\n${usage.map((c) => `  ${c}`).join("\n")}` : "";
+			if (plain.text && ctx.isIdle()) pi.sendMessage({ customType: "pi-micro-plain", content: `In plain words: ${plain.text}${how}`, display: true });
 		} catch (e) {
 			log("plain_failed", { error: String(e).slice(0, 200) });
 		}

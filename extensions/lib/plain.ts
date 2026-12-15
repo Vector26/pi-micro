@@ -329,6 +329,74 @@ export async function exampleOf(llm: SideLLM, goal: string, words: string): Prom
 }
 
 /** A correction in the user's words, as the technical change it means ("" when it could not be translated). */
+const RUNNABLE = /^(?:python3?|node|npm|npx|java|mvn|gradle|go|cargo|bash|sh|ruby|php|deno|bun|\.\/)(?:\s|$)/;
+const TESTING = /\b(pytest|unittest|npm (?:run )?test|mvn test|go test|cargo test)\b/;
+
+/**
+ * The commands a person types to use the result, copied as written from the developer's message (at most 3, tests
+ * left out). Seen live: told only "it's done", the person asked where the program was and how to start it.
+ */
+export function usageOf(message: string): string[] {
+	const out: string[] = [];
+	for (const m of message.matchAll(/```[^\n]*\n([\s\S]*?)```|`([^`\n]+)`/g)) {
+		for (const line of (m[1] ?? m[2]).split("\n")) {
+			const c = line.trim().replace(/^\$\s+/, "");
+			if (RUNNABLE.test(c) && !TESTING.test(c) && !c.includes("#") && c.length <= 120 && !out.includes(c)) out.push(c);
+		}
+	}
+	return out.slice(0, 3);
+}
+
+export const USAGE_HEAD = "To use it, type:";
+
+export const CASES_MAX = 3;
+export const CASE_HINT = "(If it should show a message, tell me the exact words. Or say: you choose.)";
+
+/**
+ * Unusual situations a person who does not program never mentions unless asked (seen live: duplicates, a missing
+ * item, zero people; the person knew the exact message every time). Plain questions, measured for jargon.
+ */
+export function casesPrompt(goal: string, plan: string, avoid: string[]): string {
+	return (
+		[
+			`A developer is building this for ${AUDIENCE}: «${goal}»`,
+			`The plan so far: «${plan}»`,
+			`List up to ${CASES_MAX} unusual situations where the person must decide what it does or shows, and the plan does not say:`,
+			"wrong or missing input, something that is not there, the same thing twice, nothing or zero, too much.",
+			`Ask each as one short question to the person. ${RULES}`,
+			"One per line, exactly: CASE: <question ending with ?>",
+			"If nothing is left open, reply: NONE",
+		].join("\n") + avoidLine(avoid)
+	);
+}
+
+export function parseCases(raw: string): string[] | null {
+	if (/^\s*NONE\b/i.test(raw)) return [];
+	const qs = [...raw.matchAll(/^\s*CASE:\s*(.+\?)\s*$/gim)].map((m) => m[1].trim()).filter((q) => !META.test(q));
+	return qs.length ? [...new Set(qs)].slice(0, CASES_MAX) : null;
+}
+
+export async function plainCases(llm: SideLLM, goal: string, plan: string): Promise<string[]> {
+	const r = await measured(llm, (avoid) => casesPrompt(goal, plan, avoid), parseCases, (qs) => qs.join(" "), (qs) => qs.map(swapJargon));
+	return r?.value ?? [];
+}
+
+/** The person's answers as testable criteria, their own words kept for anything shown. Left to the developer: skipped. */
+export async function casesOf(llm: SideLLM, goal: string, talk: [string, string][]): Promise<string[]> {
+	const raw = await llm(
+		[
+			`You are the developer, building: «${goal}»`,
+			"You asked the person, who does not program, about unusual situations. They said:",
+			...talk.flatMap(([asked, said]) => [`- you asked: «${asked}»`, `  they said: «${said}»`]),
+			"",
+			"Write each answer as one testable requirement in precise technical terms. Anything it must show uses their exact words, in quotes.",
+			"Only what they said or clearly meant. If they left one to you, skip it.",
+			"One per line, exactly: CASE: <requirement>",
+		].join("\n"),
+	).catch(() => "");
+	return [...raw.matchAll(/^\s*CASE:\s*(.+?)\s*$/gim)].map((m) => m[1]).filter((c) => c && !META.test(c));
+}
+
 export async function translateCorrection(llm: SideLLM, brief: string, words: string, goal: string): Promise<string> {
 	const raw = await llm(translatePrompt({ question: `Is this what you want? ${brief}`, options: [] }, goal, [["Is this what you want?", words]])).catch(() => "");
 	const t = parseTranslation(raw);

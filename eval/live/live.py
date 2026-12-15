@@ -130,10 +130,14 @@ def one_run(sc, rep, root):
                 m = ev.get("method")
                 if m == "select":
                     shown.append(("dialog", ev.get("title", "") + "\n" + "\n".join(ev.get("options", []))))
-                    s.send({"type": "extension_ui_response", "id": ev["id"], "value": answer_select(sc["persona"], ev.get("title", ""), ev.get("options", []))})
+                    picked = answer_select(sc["persona"], ev.get("title", ""), ev.get("options", []))
+                    shown.append(("answer", picked))
+                    s.send({"type": "extension_ui_response", "id": ev["id"], "value": picked})
                 elif m == "input":
                     shown.append(("dialog", ev.get("title", "")))
-                    s.send({"type": "extension_ui_response", "id": ev["id"], "value": answer_text(sc["persona"], ev.get("title", ""), last_reply)})
+                    said = answer_text(sc["persona"], ev.get("title", ""), last_reply)
+                    shown.append(("answer", said))
+                    s.send({"type": "extension_ui_response", "id": ev["id"], "value": said})
                 elif m == "confirm":
                     shown.append(("dialog", f"{ev.get('title', '')}\n{ev.get('message', '')}"))
                     s.send({"type": "extension_ui_response", "id": ev["id"], "confirmed": True})
@@ -169,13 +173,14 @@ def one_run(sc, rep, root):
     import re
     passed = int((re.search(r"(\d+) passed", tail) or [0, 0])[1])
     failed = int((re.search(r"(\d+) failed", tail) or [0, 0])[1]) + int((re.search(r"(\d+) error", tail) or [0, 0])[1])
-    texts = [t for _, t in shown]
+    # The commands to type are the user's input, quoted as is: the prose around them is what is measured.
+    texts = [t.split("\n\nTo use it, type:")[0] if k == "plain" else t for k, t in shown]
     meter = json.loads(subprocess.run([os.environ.get("NODE22", "node"), str(HERE / "jargon.ts")], input=json.dumps(texts), capture_output=True, text=True).stdout or "[]")
     by = {}
     for (kind, _), m in zip(shown, meter):
-        if kind != "user":
+        if kind not in ("user", "answer"):
             by.setdefault(kind, []).append(m["share"])
-    sim_user = [m["share"] for (kind, _), m in zip(shown, meter) if kind == "user"]
+    sim_user = [m["share"] for (kind, _), m in zip(shown, meter) if kind in ("user", "answer")]
     events = []
     for f in (rd / "logs").glob("*.jsonl"):
         events += [json.loads(l) for l in f.read_text().splitlines() if l.strip()]
