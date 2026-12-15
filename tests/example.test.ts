@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
-import { factsKept, JARGON_MAX, parseQuestion, parseText, plainBrief, usageOf } from "../extensions/lib/plain.ts";
+import { factsKept, JARGON_MAX, parseQuestion, parseText, plainBrief, plainMessage, usageOf } from "../extensions/lib/plain.ts";
 import { call, fakeUI, harness, say, seen } from "./helpers.ts";
 import { PLAIN_READER } from "../extensions/pi-micro.ts";
 import { summarize } from "../extensions/lib/check.ts";
@@ -138,4 +138,10 @@ test("done (UI, plain words): once the work is reviewed, every call tells the mo
 	assert.ok(!views[4].includes(PLAIN_READER), "not while working or reviewing");
 	assert.ok(views[5].includes(PLAIN_READER), "after the review");
 	assert.equal(faux.getPendingResponseCount(), 0);
+});
+
+test("plain summary: the measured test result is given to the rewrite, above the model's own words", async () => {
+	const prompts: string[] = [];
+	await plainMessage(async (p) => (prompts.push(p), "Everything is finished and works."), "C1. `split.py:24` (test_split.py:4)", "split a bill", [], ["Every test of the work passes: it does what was agreed."]);
+	assert.match(prompts[0], /Measured by the computer, and true whatever the message seems to say:\n- Every test of the work passes/);
 });

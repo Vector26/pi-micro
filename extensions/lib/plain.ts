@@ -349,19 +349,24 @@ export function plainBrief(llm: SideLLM, brief: { summary: string; criteria: str
 }
 
 /** A message for the user, said again in plain words; what is not finished is said plainly too. */
-export function plainMessage(llm: SideLLM, message: string, goal: string, notDone: string[]) {
+/**
+ * measured: facts the harness measured (the tests' result), which outrank the message: seen live, a bare list of
+ * citations ("C1. split.py:24 (test_split.py:4)") was retold as "it failed in six spots" while every test passed.
+ */
+export function plainMessage(llm: SideLLM, message: string, goal: string, notDone: string[], measured: string[] = []) {
 	return plainText(
 		llm,
 		(avoid) =>
 			[
 				`A developer working on «${goal}» wrote this message for ${AUDIENCE}:`,
 				`«${message}»`,
+				...(measured.length ? ["Measured by the computer, and true whatever the message seems to say:", ...measured.map((x) => `- ${x}`)] : []),
 				...(notDone.length ? ["Not finished:", ...notDone.map((x) => `- ${x}`)] : []),
 				`Rewrite it for them: what is done, what they can do now, ${notDone.length ? "what is not finished, " : ""}and keep every question it asks. ${RULES}`,
 				"At most 80 words. Reply with that text only.",
 			].join("\n") + avoidLine(avoid),
 		`I worked on what you asked for: «${goal}».${notDone.length ? " Some parts are not finished yet." : ""}`,
-		[goal, message, ...notDone].join("\n"),
+		[goal, message, ...notDone, ...measured].join("\n"),
 		goal,
 	);
 }

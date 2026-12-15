@@ -1051,7 +1051,10 @@ export default function piMicro(pi: ExtensionAPI) {
 	async function showPlain(ctx: ExtensionContext, message: string): Promise<void> {
 		try {
 			const notDone = [...openPoints].filter((p) => !p.startsWith("unsure")).slice(0, 5);
-			const plain = await plainMessage(sideLLM(ctx, undefined), message, state.goal, notDone);
+			const measured = lastCheck
+				? [lastCheck.ok ? "Every test of the work passes: it does what was agreed." : "Some tests of the work still fail: it is not finished."]
+				: [];
+			const plain = await plainMessage(sideLLM(ctx, undefined), message, state.goal, notDone, measured);
 			const usage = usageOf(message);
 			log("plain", { what: "reply", jargon: Number(plain.share.toFixed(3)), usage: usage.length, tries: plain.tries });
 			const how = usage.length ? `\n\n${USAGE_HEAD}\n${usage.map((c) => `  ${c}`).join("\n")}` : "";
