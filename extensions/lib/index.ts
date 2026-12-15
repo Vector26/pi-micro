@@ -245,8 +245,9 @@ function corpus(ws: string, index: CodeIndex) {
 	return c;
 }
 
-export function searchIndex(ws: string, index: CodeIndex, query: string, k = 8, queryVector?: number[]): Hit[] {
+export function searchIndex(ws: string, index: CodeIndex, query: string, k = 8, queryVector?: number[], only?: "code" | "tests"): Hit[] {
 	const { all, docs, texts } = corpus(ws, index);
+	const keep = (i: number) => !only || isTestPath(all[i].file) === (only === "tests");
 	const q = [...new Set(words(query))];
 	if (!q.length || !docs.length) return [];
 	const N = docs.length;
@@ -267,12 +268,12 @@ export function searchIndex(ws: string, index: CodeIndex, query: string, k = 8, 
 		for (const w of words(all[i].sym.name)) if (q.includes(w)) s *= 1.3;
 		return s;
 	});
-	let order = bm25.map((s, i) => [i, s] as const).filter(([, s]) => s > 0);
+	let order = bm25.map((s, i) => [i, s] as const).filter(([i, s]) => s > 0 && keep(i));
 	if (queryVector && index.vectors) {
 		// Reciprocal rank fusion of the lexical and the vector ranking.
 		const cos = all.map((_c, i) => {
 			const v = index.vectors?.[chunkHash(texts[i].slice(0, 2000))];
-			return [i, v ? cosine(queryVector, v) : -1] as const;
+			return [i, v && keep(i) ? cosine(queryVector, v) : -1] as const;
 		});
 		const rank = (list: (readonly [number, number])[]) => new Map([...list].sort((a, b) => b[1] - a[1]).map(([i], r) => [i, r]));
 		const r1 = rank(order);
@@ -374,8 +375,13 @@ export function hitLine(h: Hit): string {
 	return `${h.file}:${h.line}-${h.end} ${h.kind} ${h.name}`;
 }
 
-/** The request's most related code, for the UNDERSTAND/PLAN pin. */
+/** The request's most related code and tests, for the UNDERSTAND/PLAN pin (tests listed apart: they would crowd out the code). */
 export function localize(ws: string, index: CodeIndex, request: string, k = 5): string {
-	const hits = searchIndex(ws, index, request, k);
-	return hits.length ? `[pi-micro index] Code most related to the request (the harness's code index; read before deciding): ${hits.map(hitLine).join(" | ")}` : "";
+	const code = searchIndex(ws, index, request, k, undefined, "code");
+	const tests = searchIndex(ws, index, request, 3, undefined, "tests");
+	if (!code.length && !tests.length) return "";
+	return (
+		`[pi-micro index] Code most related to the request (the harness's code index; read before deciding): ${code.map(hitLine).join(" | ") || "none"}` +
+		(tests.length ? `\nRelated tests: ${tests.map(hitLine).join(" | ")}` : "")
+	);
 }
