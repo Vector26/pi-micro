@@ -1464,7 +1464,7 @@ export default function piMicro(pi: ExtensionAPI) {
 			const path = String(input.path ?? "");
 			const file = workspaceFile(ctx.cwd, gates.abs(path));
 			if (file?.endsWith(".py")) {
-				const missing = await missingRefs(sandboxExec, ctx.cwd, file, prior ?? "");
+				const missing = await missingRefs(sandboxExec, ctx.cwd, file, prior ?? "", isTestPath(path, state.brief?.check));
 				if (missing.length) {
 					log("claims_refs", { path, n: missing.length });
 					extra.push({ type: "text", text: `\n${refsNote(path, missing)}` });

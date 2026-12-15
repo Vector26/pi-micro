@@ -19,7 +19,16 @@ import { workspaceFile } from "./sandbox.ts";
 const PY = String.raw`
 import ast, difflib, importlib, importlib.util, json, os, sys
 path, ws, before = sys.argv[1], sys.argv[2], sys.argv[3]
+tests = len(sys.argv) > 4 and sys.argv[4] == "1"
 sys.path[:0] = [ws, os.path.dirname(path)]
+root = os.path.realpath(ws) + os.sep
+def own(mod):
+    # The project's own code (not its .venv): a test written first may name what is not written yet.
+    f = os.path.realpath(getattr(mod, "__file__", None) or "")
+    return f.startswith(root) and "site-packages" not in f and "/.venv/" not in f
+def unwritten(name):
+    top = name.split(".")[0]
+    return top not in sys.stdlib_module_names and importlib.util.find_spec(top) is None
 def package_of(p):
     rel = os.path.relpath(os.path.dirname(p), ws)
     return "" if rel == "." else rel.replace(os.sep, ".")
@@ -33,6 +42,7 @@ def problems(src):
         try:
             return importlib.import_module(name), None
         except ModuleNotFoundError as e:
+            if tests and unwritten(e.name or name): return None, None
             return None, f"no module named {e.name}"
         except Exception:
             return None, ""  # it exists but fails to import: not a naming problem
@@ -55,7 +65,7 @@ def problems(src):
             if err:
                 out.add(f"line {n.lineno}: from {n.module or '.'} import ...: {err}")
                 continue
-            if mod is None: continue
+            if mod is None or (tests and own(mod)): continue
             for a in n.names:
                 if a.name == "*": continue
                 if hasattr(mod, a.name):
@@ -80,7 +90,7 @@ def problems(src):
             continue
         obj, shown = mods[x.id], x.id
         for attr in parts:
-            if type(obj).__name__ != "module":
+            if type(obj).__name__ != "module" or (tests and own(obj)):
                 break
             if hasattr(obj, attr):
                 obj, shown = getattr(obj, attr), f"{shown}.{attr}"
@@ -99,10 +109,12 @@ print(json.dumps(sorted((p for p in problems(after) if strip(p) not in old), key
 `;
 
 /** Names a Python change introduced that do not exist, one line each ([] when all resolve or nothing could be checked). */
-export async function missingRefs(exec: Exec, ws: string, file: string, before: string): Promise<string[]> {
+/** tests: the file is a test, so the project's own names it uses may not be written yet (tests first); others still count. */
+export async function missingRefs(exec: Exec, ws: string, file: string, before: string, tests = false): Promise<string[]> {
 	if (!file.endsWith(".py") || before.length > 200_000) return [];
 	const venv = existsSync(join(ws, ".venv/bin/python"));
-	const argv = venv ? ["env", "-u", "PYTHONPATH", join(ws, ".venv/bin/python"), "-I", "-c", PY, file, ws, before] : ["python3", "-I", "-c", PY, file, ws, before];
+	const args = [file, ws, before, tests ? "1" : "0"];
+	const argv = venv ? ["env", "-u", "PYTHONPATH", join(ws, ".venv/bin/python"), "-I", "-c", PY, ...args] : ["python3", "-I", "-c", PY, ...args];
 	try {
 		const r = await exec(argv, ws, { timeoutMs: 30_000 });
 		if (r.code !== 0) return [];

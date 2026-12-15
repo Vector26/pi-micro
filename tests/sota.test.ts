@@ -324,6 +324,24 @@ test("claims: names a change introduces are imported in the sandbox; missing one
 	assert.equal(events().filter((e) => e.event === "claims_refs").length, 1);
 });
 
+test("claims: a test written first may name project code that is not written yet; library names still count", async () => {
+	const { missingRefs } = await import("../extensions/lib/claims.ts");
+	const { spawnSync } = await import("node:child_process");
+	const exec = async (argv: string[], cwd: string) => {
+		const r = spawnSync(argv[0], argv.slice(1), { cwd });
+		return { code: r.status ?? 1, stdout: r.stdout, stderr: r.stderr };
+	};
+	const ws = mkdtempSync(join(tmpdir(), "pim-tdd-"));
+	writeFileSync(join(ws, "shop.py"), "def add(item):\n    return [item]\n");
+	const test = "import json\nfrom shop import add, remove\nimport shopsync\n\ndef test_remove():\n    assert remove(add('a'), 'a') == []\n    json.dumpz({})\n";
+	writeFileSync(join(ws, "test_shop.py"), test);
+	writeFileSync(join(ws, "app.py"), test.replace("json.dumpz({})", "pass"));
+	const inTest = await missingRefs(exec as never, ws, join(ws, "test_shop.py"), "", true);
+	assert.deepEqual(inTest, ["line 7: json.dumpz: json has no dumpz (did you mean dump or dumps?)"]);
+	const inCode = await missingRefs(exec as never, ws, join(ws, "app.py"), "", false);
+	assert.deepEqual(inCode, ["line 2: from shop import remove: shop has no remove", "line 3: import shopsync: no module named shopsync"]);
+});
+
 test("claims: citations that do not exist are found; URLs outside the sources are found", async () => {
 	const { badCitations, unsourcedUrls } = await import("../extensions/lib/claims.ts");
 	const ws = mkdtempSync(join(tmpdir(), "pim-cite-"));
