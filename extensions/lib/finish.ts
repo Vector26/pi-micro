@@ -73,11 +73,34 @@ export function unfinished(diff: string, check = ""): string[] {
 const RAISED = /\b(?:raise|throw\s+new)\s+[\w.]+\(\s*f?(["'`])((?:(?!\1).){8,}?)\1/;
 const words = (message: string): string[] => message.toLowerCase().replace(/\$?\{[^}]*\}/g, " ").match(/[a-z]+/g) ?? [];
 
-/** Same opening (3+ words) and a later word in common, but not the same words: one kind of case, worded twice. */
+/** How many words two lists share in order (longest common subsequence). */
+function shared(x: string[], y: string[]): number {
+	let prev: number[] = new Array(y.length + 1).fill(0);
+	for (const w of x) {
+		const row = [0];
+		for (let j = 0; j < y.length; j++) row.push(w === y[j] ? prev[j] + 1 : Math.max(prev[j + 1], row[j]));
+		prev = row;
+	}
+	return prev[y.length];
+}
+
+/** How alike two messages are, 0-1: the share of their words they have in common, in order. */
+function likeness(a: string, b: string): number {
+	const x = words(a);
+	const y = words(b);
+	return x.length + y.length ? (2 * shared(x, y)) / (x.length + y.length) : 0;
+}
+
+/**
+ * One kind of case worded twice: not the same words, but all but a word or two the same (seen live, iceberg-4748:
+ * «Cannot update to a column that will be deleted» beside «Cannot update a column that will be deleted»), or the same
+ * opening (3+ words) and a later word in common.
+ */
 function reworded(a: string, b: string): boolean {
 	const x = words(a);
 	const y = words(b);
 	if (x.join(" ") === y.join(" ")) return false;
+	if (Math.min(x.length, y.length) >= 4 && likeness(a, b) >= 0.8) return true;
 	let k = 0;
 	while (k < Math.min(x.length, y.length) && x[k] === y[k]) k++;
 	const rest = new Set(y.slice(k).filter((w) => w.length >= 4));
@@ -102,7 +125,8 @@ export function rewordedErrors(diff: string, read: (path: string) => string | nu
 			.filter((e): e is readonly [number, string] => !!e[1] && !added.has(e[0]));
 		for (const [n, line] of f.added) {
 			const mine = RAISED.exec(line)?.[2];
-			const old = mine && existing.find(([, e]) => reworded(mine, e));
+			// The closest one: «update to a column» is nearer «update a column» than «add to a column».
+			const old = mine ? existing.filter(([, e]) => reworded(mine, e)).sort((p, q) => likeness(mine, q[1]) - likeness(mine, p[1]))[0] : undefined;
 			if (old) out.push(`${f.path}:${n} words an error differently from line ${old[0]}, for what looks like the same kind of case: «${mine}» vs «${old[1]}». Code and tests may match the existing words: reuse them unless the case differs`);
 		}
 	}

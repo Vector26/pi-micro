@@ -184,3 +184,28 @@ test("finish: a new error worded differently from an existing one for the same k
 	const testDiff = diff.replaceAll("pyiceberg/schema.py", "tests/test_schema.py");
 	assert.deepEqual(rewordedErrors(testDiff, () => file), [], "tests are not checked");
 });
+
+test("reworded errors: a near copy is flagged against the closest existing message (seen live: iceberg-4748, one word added)", () => {
+	const file = [
+		"def add_column(self, path):",
+		'    raise ValueError(f"Cannot add to a column that will be deleted: {parent}")',
+		"def update_column(self, path):",
+		'    raise ValueError(f"Cannot update a column that will be deleted: {full_name}")',
+		'    raise ValueError(f"Invalid value for start: {start}")',
+		"    if ancestor_deleted:",
+		'        raise ValueError(f"Cannot update to a column that will be deleted: {parent_path}")',
+		'    raise ValueError(f"Invalid value for end: {end}")',
+	].join("\n");
+	const diff = [
+		"diff --git a/pyiceberg/table/update/schema.py b/pyiceberg/table/update/schema.py",
+		"--- a/pyiceberg/table/update/schema.py",
+		"+++ b/pyiceberg/table/update/schema.py",
+		"@@ -5,0 +6,3 @@",
+		"+    if ancestor_deleted:",
+		'+        raise ValueError(f"Cannot update to a column that will be deleted: {parent_path}")',
+		'+    raise ValueError(f"Invalid value for end: {end}")',
+	].join("\n");
+	const out = rewordedErrors(diff, () => file);
+	assert.equal(out.length, 1, `«end» beside «start» is a different case: ${out.join("\n")}`);
+	assert.match(out[0], /schema\.py:7 words an error differently from line 4[^«]*«Cannot update to a column that will be deleted: \{parent_path\}» vs «Cannot update a column that will be deleted: \{full_name\}»/);
+});
