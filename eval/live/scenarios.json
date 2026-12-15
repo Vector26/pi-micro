@@ -1,24 +1,34 @@
 [
-  {
-    "id": "shopping",
-    "request": "I want a small program to keep my shopping list on this computer.",
-    "persona": "You keep a shopping list. You want to type things like: python3 shop.py add milk / python3 shop.py list / python3 shop.py remove milk. list shows the items one per line, in the order you added them. Adding the same item twice keeps only one. Removing something that is not on the list just says: not on the list. The list must still be there tomorrow, so it is saved in a file next to the program.",
-    "hidden": "import json, os, shutil, subprocess, sys, tempfile\nimport pytest\nHERE = os.path.dirname(os.path.abspath(__file__))\n@pytest.fixture\ndef run(tmp_path):\n    shutil.copy(os.path.join(HERE, 'shop.py'), tmp_path)\n    def go(*a):\n        return subprocess.run([sys.executable, 'shop.py', *a], cwd=tmp_path, capture_output=True, text=True, timeout=20)\n    return go\ndef test_add_list_order(run):\n    run('add', 'milk'); run('add', 'bread')\n    assert run('list').stdout.split() == ['milk', 'bread']\ndef test_no_duplicates(run):\n    run('add', 'milk'); run('add', 'milk')\n    assert run('list').stdout.split() == ['milk']\ndef test_remove(run):\n    run('add', 'milk'); run('add', 'eggs'); run('remove', 'milk')\n    assert run('list').stdout.split() == ['eggs']\ndef test_remove_missing(run):\n    assert 'not on the list' in (run('remove', 'tea').stdout + run('remove', 'tea').stderr).lower()\ndef test_persists(run):\n    run('add', 'jam')\n    assert 'jam' in run('list').stdout\n"
+ {
+  "id": "shopping",
+  "request": "I want a small program to keep my shopping list on this computer.",
+  "persona": "You keep a shopping list. You want to type things like: python3 shop.py add milk / python3 shop.py list / python3 shop.py remove milk. list shows the items one per line, in the order you added them. Adding the same item twice keeps only one. Removing something that is not on the list just says: not on the list. The list must still be there tomorrow, so it is saved in a file next to the program.",
+  "hidden": "import json, os, shutil, subprocess, sys, tempfile\nimport pytest\nHERE = os.path.dirname(os.path.abspath(__file__))\n@pytest.fixture\ndef run(tmp_path):\n    shutil.copy(os.path.join(HERE, 'shop.py'), tmp_path)\n    def go(*a):\n        return subprocess.run([sys.executable, 'shop.py', *a], cwd=tmp_path, capture_output=True, text=True, timeout=20)\n    return go\ndef test_add_list_order(run):\n    run('add', 'milk'); run('add', 'bread')\n    assert run('list').stdout.split() == ['milk', 'bread']\ndef test_no_duplicates(run):\n    run('add', 'milk'); run('add', 'milk')\n    assert run('list').stdout.split() == ['milk']\ndef test_remove(run):\n    run('add', 'milk'); run('add', 'eggs'); run('remove', 'milk')\n    assert run('list').stdout.split() == ['eggs']\ndef test_remove_missing(run):\n    assert 'not on the list' in (run('remove', 'tea').stdout + run('remove', 'tea').stderr).lower()\ndef test_persists(run):\n    run('add', 'jam')\n    assert 'jam' in run('list').stdout\n"
+ },
+ {
+  "id": "bill",
+  "request": "Make me something that splits a restaurant bill between friends, with a tip.",
+  "persona": "You want to type: python3 split.py 120 4 15 (the bill, how many people, the tip in percent). The tip is optional; without it the tip is 15 percent. It prints exactly one line like: Each pays 34.50 (always two decimals). If the number of people is 0 or less it prints: need at least one person.",
+  "hidden": "import os, subprocess, sys\nHERE = os.path.dirname(os.path.abspath(__file__))\ndef run(*a):\n    r = subprocess.run([sys.executable, os.path.join(HERE, 'split.py'), *a], capture_output=True, text=True, timeout=20)\n    return (r.stdout + r.stderr).strip()\ndef test_basic():\n    assert 'Each pays 34.50' in run('120', '4', '15')\ndef test_default_tip():\n    assert 'Each pays 34.50' in run('120', '4')\ndef test_two_decimals():\n    assert 'Each pays 11.00' in run('30', '3', '10')\ndef test_no_people():\n    assert 'need at least one person' in run('50', '0').lower()\n"
+ },
+ {
+  "id": "age-bug",
+  "request": "My age calculator says I am 31 but I am 30. Can you fix it?",
+  "persona": "You were born on 20 November 1995. Today you are 30. On your birthday you turn a year older. Someone born on 29 February is a year older on 1 March in years without 29 February. You just want the right age; you use it by typing: python3 age.py 1995-11-20",
+  "seed": {
+   "age.py": "import sys\nfrom datetime import date\n\n\ndef age(birth, today):\n    return today.year - birth.year\n\n\nif __name__ == '__main__':\n    print(age(date.fromisoformat(sys.argv[1]), date.today()))\n",
+   "test_age.py": "from datetime import date\nfrom age import age\n\n\ndef test_after_birthday():\n    assert age(date(1990, 1, 1), date(2020, 6, 1)) == 30\n"
   },
-  {
-    "id": "bill",
-    "request": "Make me something that splits a restaurant bill between friends, with a tip.",
-    "persona": "You want to type: python3 split.py 120 4 15 (the bill, how many people, the tip in percent). The tip is optional; without it the tip is 15 percent. It prints exactly one line like: Each pays 34.50 (always two decimals). If the number of people is 0 or less it prints: need at least one person.",
-    "hidden": "import os, subprocess, sys\nHERE = os.path.dirname(os.path.abspath(__file__))\ndef run(*a):\n    r = subprocess.run([sys.executable, os.path.join(HERE, 'split.py'), *a], capture_output=True, text=True, timeout=20)\n    return (r.stdout + r.stderr).strip()\ndef test_basic():\n    assert 'Each pays 34.50' in run('120', '4', '15')\ndef test_default_tip():\n    assert 'Each pays 34.50' in run('120', '4')\ndef test_two_decimals():\n    assert 'Each pays 11.00' in run('30', '3', '10')\ndef test_no_people():\n    assert 'need at least one person' in run('50', '0').lower()\n"
+  "hidden": "import os, sys\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\nfrom datetime import date\nfrom age import age\ndef test_before_birthday():\n    assert age(date(1995, 11, 20), date(2026, 6, 1)) == 30\ndef test_on_birthday():\n    assert age(date(1995, 11, 20), date(2026, 11, 20)) == 31\ndef test_after_birthday():\n    assert age(date(1990, 1, 1), date(2020, 6, 1)) == 30\ndef test_leap_day():\n    assert age(date(2000, 2, 29), date(2025, 2, 28)) == 24\n    assert age(date(2000, 2, 29), date(2025, 3, 1)) == 25\n"
+ },
+ {
+  "id": "expenses",
+  "request": "Can you make my expense tracker show how much I spent on each thing?",
+  "persona": "You already track your spending by typing: python3 expenses.py add 12.50 food (it says: Added.) and python3 expenses.py total (it says: Total: 12.50). Now you also want to type: python3 expenses.py report and see one line for each kind of thing you spend on, in alphabetical order, with the amounts added up, like: food: 20.00 and on the next line rent: 500.00 (always two decimals). If nothing was added yet, report just says: no expenses yet. Adding and total must keep working exactly as before.",
+  "seed": {
+   "expenses.py": "import json, os, sys\n\nFILE = 'expenses.json'\n\n\ndef load():\n    if not os.path.exists(FILE):\n        return []\n    with open(FILE) as f:\n        return json.load(f)\n\n\ndef save(items):\n    with open(FILE, 'w') as f:\n        json.dump(items, f)\n\n\ndef main(argv):\n    items = load()\n    if argv[:1] == ['add'] and len(argv) == 3:\n        items.append({'amount': float(argv[1]), 'category': argv[2]})\n        save(items)\n        print('Added.')\n    elif argv[:1] == ['total']:\n        print(f\"Total: {sum(i['amount'] for i in items):.2f}\")\n    else:\n        print('usage: expenses.py add <amount> <category> | total')\n        return 2\n    return 0\n\n\nif __name__ == '__main__':\n    sys.exit(main(sys.argv[1:]))\n",
+   "test_expenses.py": "import os, shutil, subprocess, sys\n\nHERE = os.path.dirname(os.path.abspath(__file__))\n\n\ndef run(d, *a):\n    r = subprocess.run([sys.executable, 'expenses.py', *a], cwd=d, capture_output=True, text=True, timeout=20)\n    return r.stdout.strip()\n\n\ndef test_total(tmp_path):\n    shutil.copy(os.path.join(HERE, 'expenses.py'), tmp_path)\n    run(tmp_path, 'add', '12.50', 'food')\n    run(tmp_path, 'add', '500', 'rent')\n    assert run(tmp_path, 'total') == 'Total: 512.50'\n"
   },
-  {
-    "id": "age-bug",
-    "request": "My age calculator says I am 31 but I am 30. Can you fix it?",
-    "persona": "You were born on 20 November 1995. Today you are 30. On your birthday you turn a year older. Someone born on 29 February is a year older on 1 March in years without 29 February. You just want the right age; you use it by typing: python3 age.py 1995-11-20",
-    "seed": {
-      "age.py": "import sys\nfrom datetime import date\n\n\ndef age(birth, today):\n    return today.year - birth.year\n\n\nif __name__ == '__main__':\n    print(age(date.fromisoformat(sys.argv[1]), date.today()))\n",
-      "test_age.py": "from datetime import date\nfrom age import age\n\n\ndef test_after_birthday():\n    assert age(date(1990, 1, 1), date(2020, 6, 1)) == 30\n"
-    },
-    "hidden": "import os, sys\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\nfrom datetime import date\nfrom age import age\ndef test_before_birthday():\n    assert age(date(1995, 11, 20), date(2026, 6, 1)) == 30\ndef test_on_birthday():\n    assert age(date(1995, 11, 20), date(2026, 11, 20)) == 31\ndef test_after_birthday():\n    assert age(date(1990, 1, 1), date(2020, 6, 1)) == 30\ndef test_leap_day():\n    assert age(date(2000, 2, 29), date(2025, 2, 28)) == 24\n    assert age(date(2000, 2, 29), date(2025, 3, 1)) == 25\n"
-  }
+  "hidden": "import glob, os, shutil, subprocess, sys, tempfile\nHERE = os.path.dirname(os.path.abspath(__file__))\ndef fresh():\n    d = tempfile.mkdtemp()\n    for f in glob.glob(os.path.join(HERE, '*.py')):\n        if not os.path.basename(f).startswith('test_'):\n            shutil.copy(f, d)\n    return d\ndef run(d, *a):\n    r = subprocess.run([sys.executable, 'expenses.py', *a], cwd=d, capture_output=True, text=True, timeout=20)\n    return (r.stdout + r.stderr).strip()\ndef test_report():\n    d = fresh()\n    run(d, 'add', '12.50', 'food'); run(d, 'add', '500', 'rent'); run(d, 'add', '7.50', 'food')\n    assert run(d, 'report').splitlines() == ['food: 20.00', 'rent: 500.00']\ndef test_report_empty():\n    assert 'no expenses yet' in run(fresh(), 'report').lower()\ndef test_total_still_works():\n    d = fresh()\n    run(d, 'add', '12.50', 'food'); run(d, 'add', '500', 'rent')\n    assert run(d, 'total') == 'Total: 512.50'\ndef test_add_still_works():\n    d = fresh()\n    assert run(d, 'add', '3', 'coffee') == 'Added.'\n    assert run(d, 'total') == 'Total: 3.00'\n"
+ }
 ]
