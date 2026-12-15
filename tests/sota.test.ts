@@ -239,3 +239,66 @@ test("the run's outcome is written for pi-micro-best", async (t) => {
 	assert.equal(r.brief.check, "python3 -m pytest -q");
 	assert.equal(r.check.ok, true);
 });
+
+// ------------------------------------------------------------------ web research
+
+test("web: only https on the default port to public addresses; deny list; html to text", async () => {
+	const { privateAddress, toText, urlProblem } = await import("../extensions/lib/web.ts");
+	for (const ip of ["127.0.0.1", "10.1.2.3", "172.20.0.1", "192.168.1.18", "100.64.100.83", "169.254.169.254", "::1", "fd00::1", "::ffff:10.0.0.1", "0.0.0.0"]) {
+		assert.ok(privateAddress(ip), ip);
+	}
+	for (const ip of ["8.8.8.8", "151.101.1.69", "2606:4700::1111"]) assert.ok(!privateAddress(ip), ip);
+	assert.equal(urlProblem("https://docs.python.org/3/library/decimal.html"), null);
+	assert.match(urlProblem("http://docs.python.org/") ?? "", /only https/);
+	assert.match(urlProblem("https://127.0.0.1/admin") ?? "", /private/);
+	assert.match(urlProblem("https://batcomputer.tail1234.ts.net/") ?? "", /local name/);
+	assert.match(urlProblem("https://user:pw@example.com/") ?? "", /credentials/);
+	assert.match(urlProblem("https://example.com:8443/") ?? "", /default port/);
+	assert.match(urlProblem("https://github.com/apache/iceberg-python/pull/4704", ["github.com/apache/iceberg-python"]) ?? "", /blocked for this run/);
+	assert.equal(toText("<html><script>x()</script><p>Hello&nbsp;<b>world</b> &amp; &#169;</p></html>"), "Hello world & ©");
+});
+
+test("research: search, a fresh-context answer with sources; denied results never shown; off headless unless allowed", async (t) => {
+	const { createServer } = await import("node:http");
+	const queries: string[] = [];
+	const server = createServer((req, res) => {
+		queries.push(new URL(req.url ?? "", "http://x").searchParams.get("q") ?? "");
+		res.setHeader("content-type", "application/json");
+		res.end(
+			JSON.stringify({
+				results: [
+					{ title: "decimal docs", url: "https://docs.invalid/decimal", content: "Decimal exponents may be positive" },
+					{ title: "the fix", url: "https://github.com/apache/iceberg-python/pull/4285", content: "the answer" },
+				],
+			}),
+		);
+	});
+	await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+	t.after(() => server.close());
+	const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+	const { session, faux, events } = await harness(t, { env: { PI_MICRO_SEARCH_URL: base, PI_MICRO_WEB: "1", PI_MICRO_WEB_DENY: "github.com/apache/iceberg-python" } });
+	const { views, step } = recorder();
+	faux.setResponses([
+		step(() => call("research", { question: "What does a negative scale mean for a Python Decimal?", query: "python decimal negative exponent scale" })),
+		step(() => say("A negative scale means trailing zeros: Decimal('1E+2') (https://docs.invalid/decimal).")),
+		step(() => say("Noted.")),
+	]);
+	await session.prompt("How do negative-scale decimals work in this codebase?");
+	await session.agent.waitForIdle();
+	assert.deepEqual(queries, ["python decimal negative exponent scale"]);
+	assert.match(views[1], /untrusted web text[\s\S]*QUESTION: What does a negative scale mean[\s\S]*docs\.invalid\/decimal/);
+	assert.doesNotMatch(views[1], /iceberg-python\/pull/, "a denied result never reaches the model");
+	assert.match(views[2], /Decimal\('1E\+2'\)[\s\S]*Sources:\n- decimal docs https:\/\/docs\.invalid\/decimal\n\(research: answered in a fresh context from 0 page\(s\)/);
+	const ev = events().find((e) => e.event === "research");
+	assert.deepEqual(ev.results, ["https://docs.invalid/decimal"], "every URL shown is logged");
+	assert.equal(ev.failed.length, 1, "the page that failed to load is logged too");
+});
+
+test("research is off in a headless run unless PI_MICRO_WEB=1", async (t) => {
+	const { session, faux } = await harness(t, { env: { PI_MICRO_SEARCH_URL: "http://127.0.0.1:9" } });
+	const { views, step } = recorder();
+	faux.setResponses([step(() => call("research", { question: "How do Python decimals handle exponents?", query: "python decimal exponent" })), step(() => say("ok"))]);
+	await session.prompt("How do decimals work in this codebase?");
+	await session.agent.waitForIdle();
+	assert.match(views[1], /Web research is off in this run/);
+});

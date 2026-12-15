@@ -20,7 +20,10 @@ import { type CheckRunner, sandboxRunner } from "../extensions/lib/check.ts";
 import { isTestPath } from "../extensions/lib/flow.ts";
 import { workspaceProblem } from "../extensions/lib/sandbox.ts";
 
-const SKIP = new Set([".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", "dist", "build", "target"]);
+/** Not the work: environments and build output, left out of diffs and of what is applied. */
+const SKIP = new Set([".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", "dist", "build", "target", ".m2repo"]);
+/** Copies keep the environment (a candidate's check needs its .venv or Maven repo); only caches are dropped. */
+const COPY_SKIP = new Set([".git", "__pycache__", ".pytest_cache"]);
 
 /** Every file under `dir` (relative path -> text), skipping SKIP folders. */
 export function snapshot(dir: string, rel = ""): Map<string, string> {
@@ -87,7 +90,7 @@ export async function best(opts: { cwd: string; task: string; n: number; runAgen
 	try {
 		for (let i = 0; i < opts.n; i++) {
 			const dir = join(work, `c${i}`);
-			cpSync(opts.cwd, dir, { recursive: true, filter: (src) => !SKIP.has(src.split("/").pop() ?? "") });
+			cpSync(opts.cwd, dir, { recursive: true, filter: (src) => !COPY_SKIP.has(src.split("/").pop() ?? "") });
 			const resultFile = join(work, `c${i}.json`);
 			say(`candidate ${i + 1}/${opts.n}: running`);
 			try {
@@ -116,7 +119,7 @@ export async function best(opts: { cwd: string; task: string; n: number; runAgen
 				}
 				// Candidate i's code with candidate j's tests on top, in a scratch copy.
 				const x = join(work, `x${i}-${j}`);
-				cpSync(cands[i].dir, x, { recursive: true, filter: (src) => !SKIP.has(src.split("/").pop() ?? "") });
+				cpSync(cands[i].dir, x, { recursive: true, filter: (src) => !COPY_SKIP.has(src.split("/").pop() ?? "") });
 				for (const [p, t] of judge.tests) {
 					mkdirSync(dirname(join(x, p)), { recursive: true });
 					writeFileSync(join(x, p), t, "latin1");

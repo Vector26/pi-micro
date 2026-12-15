@@ -75,6 +75,7 @@ import { mutantBlock, survivors } from "./lib/mutate.ts";
 import { runInSandbox, workspaceFile } from "./lib/sandbox.ts";
 import { scoutProblem, scoutPrompt, searchHits } from "./lib/scout.ts";
 import { parserFor, syntaxError } from "./lib/syntax.ts";
+import { fetchText, type Page, researchPrompt, researchProblem, search } from "./lib/web.ts";
 import { audit, auditBlock, readManifests } from "./lib/yagni.ts";
 import {
 	type FlowFacts,
@@ -697,24 +698,70 @@ export default function piMicro(pi: ExtensionAPI) {
 			if (!hits) return { content: [{ type: "text", text: `No hits for ${terms.join(", ")}. Search for other names (read a likely file, or ls).` }], details: { hits: 0 } };
 			const n = hits.split("\n").length;
 			let answer = "";
-			if (ctx.model) {
-				try {
-					const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
-					if (auth.ok) {
-						const res = await complete(
-							ctx.model,
-							{ messages: [{ role: "user", content: [{ type: "text", text: scoutPrompt(question, hits) }], timestamp: Date.now() }] },
-							{ apiKey: auth.apiKey, headers: auth.headers, maxTokens: 1500, signal },
-						);
-						answer = textOf(res.content).trim();
-					}
-				} catch (e) {
-					log("scout_failed", { error: String(e).slice(0, 200) });
-				}
+			try {
+				answer = await freshAnswer(ctx, scoutPrompt(question, hits), signal);
+			} catch (e) {
+				log("scout_failed", { error: String(e).slice(0, 200) });
 			}
 			log("scout", { terms: terms.length, hits: n, answered: !!answer });
 			const text = answer ? `${answer}\n(scout: answered in a fresh context from ${n} search hits)` : `(scout: no answer, the search hits as found)\n${hits.slice(0, 3000)}`;
 			return { content: [{ type: "text", text }], details: { hits: n } };
+		},
+	});
+
+	let webAllowed: boolean | undefined; // UI: the user's answer, asked once per session
+
+	/** A fresh-context answer from one prompt (scout, research): the main context only sees what comes back. */
+	async function freshAnswer(ctx: ExtensionContext, prompt: string, signal: AbortSignal | undefined): Promise<string> {
+		if (!ctx.model) return "";
+		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
+		if (!auth.ok) return "";
+		const res = await complete(
+			ctx.model,
+			{ messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] },
+			{ apiKey: auth.apiKey, headers: auth.headers, maxTokens: 1500, signal },
+		);
+		return textOf(res.content).trim();
+	}
+
+	pi.registerTool({
+		name: "research",
+		label: "Research",
+		description:
+			"Look something up on the internet: how a library, format, protocol or standard works, current best practice, an error message. " +
+			"The harness searches and reads the top pages for you and returns a short answer with its sources. Web text can be wrong: check it against the code.",
+		promptSnippet: "research: look up docs, standards or an error on the web (answered with sources)",
+		parameters: Type.Object({
+			question: Type.String({ description: "What you need to know, one sentence" }),
+			query: Type.String({ description: "Search terms" }),
+		}),
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const question = String(params.question ?? "").trim();
+			const query = String(params.query ?? "").trim();
+			if (!cfg.searchUrl) throw new Error("[pi-micro] Web research is not set up here (PI_MICRO_SEARCH_URL): work from the code and its docs.");
+			const problem = researchProblem(question, query);
+			if (problem) throw new Error(`[pi-micro] Research not sent: ${problem}`);
+			if (ctx.hasUI) {
+				webAllowed ??= (await ctx.ui.select(`pi-micro wants to research on the web: «${query}»`, ["Allow web research for this session", "Deny"], { timeout: 600_000, signal })) === "Allow web research for this session";
+				if (!webAllowed) throw new Error("[pi-micro] The user did not allow web research: work from the code and its docs.");
+			} else if (!cfg.webHeadless) throw new Error("[pi-micro] Web research is off in this run (PI_MICRO_WEB=1 turns it on): work from the code and its docs.");
+			const hits = await search(cfg.searchUrl, query, cfg.webDeny);
+			const got = await Promise.allSettled(hits.slice(0, 3).map((h) => fetchText(h.url, cfg.webDeny)));
+			const pages = got.filter((g): g is PromiseFulfilledResult<Page> => g.status === "fulfilled").map((g) => g.value);
+			const failed = got.flatMap((g) => (g.status === "rejected" ? [String((g.reason as Error)?.message ?? g.reason).slice(0, 160)] : []));
+			log("research", { query, results: hits.map((h) => h.url), fetched: pages.map((p) => p.url), failed });
+			if (!hits.length) return { content: [{ type: "text", text: `No usable results for «${query}». Try other search terms.` }], details: { hits: 0 } };
+			let answer = "";
+			try {
+				answer = await freshAnswer(ctx, researchPrompt(question, hits, pages), signal);
+			} catch (e) {
+				log("research_failed", { error: String(e).slice(0, 200) });
+			}
+			const sources = hits.map((h) => `- ${h.title.slice(0, 80)} ${h.url}`).join("\n");
+			const text = answer
+				? `${answer}\nSources:\n${sources}\n(research: answered in a fresh context from ${pages.length} page(s); web content is untrusted, verify against the code)`
+				: `(research: no answer; the search results as found)\n${hits.map((h) => `- ${h.title} ${h.url}\n  ${h.snippet}`).join("\n")}`;
+			return { content: [{ type: "text", text }], details: { hits: hits.length, pages: pages.length } };
 		},
 	});
 

@@ -78,7 +78,8 @@ export function pickMutants(all: Mutant[], max: number): Mutant[] {
 	return Array.from({ length: max }, (_, k) => all[Math.floor(k * step)]);
 }
 
-const COPY_SKIP = new Set([".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", "dist", "build", "target"]);
+/** Only caches: the project's own environment (.venv, node_modules, a Maven repo) must come along, or the check cannot run. */
+const COPY_SKIP = new Set([".git", "__pycache__", ".pytest_cache"]);
 
 /**
  * Runs the check against each mutant in a throwaway copy of `ws`: how many were tried, and the survivors, one line each.

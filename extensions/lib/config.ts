@@ -3,7 +3,7 @@
  * parameters: short thinking, few full tool outputs, early compaction.
  */
 
-export const LAYERS = ["anchor", "watchdog", "aging", "compact", "gates", "knowledge", "grammar", "syntax", "rollback", "mutants", "ask", "scout"] as const;
+export const LAYERS = ["anchor", "watchdog", "aging", "compact", "gates", "knowledge", "grammar", "syntax", "rollback", "mutants", "ask", "scout", "research"] as const;
 export type Layer = (typeof LAYERS)[number];
 
 export interface MicroConfig {
@@ -25,6 +25,12 @@ export interface MicroConfig {
 	mutants: number;
 	/** Where to write the run's outcome as JSON for pi-micro-best ("" = nowhere). */
 	resultFile: string;
+	/** SearXNG base URL for the research tool ("" = no web research). */
+	searchUrl: string;
+	/** Headless runs may research without asking (PI_MICRO_WEB=1); with a UI the user allows it once per session. */
+	webHeadless: boolean;
+	/** URL substrings the research tool never fetches or shows. */
+	webDeny: string[];
 }
 
 function num(env: NodeJS.ProcessEnv, key: string, fallback: number): number {
@@ -48,5 +54,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): MicroConfig {
 		logDir: env.PI_MICRO_LOG_DIR ?? "",
 		mutants: Math.max(0, Math.floor(num(env, "PI_MICRO_MUTANTS", 5))),
 		resultFile: env.PI_MICRO_RESULT_FILE ?? "",
+		searchUrl: env.PI_MICRO_SEARCH_URL ?? "",
+		webHeadless: env.PI_MICRO_WEB === "1",
+		webDeny: (env.PI_MICRO_WEB_DENY ?? "").split(",").map((s) => s.trim()).filter(Boolean),
 	};
 }
