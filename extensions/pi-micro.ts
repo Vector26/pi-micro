@@ -58,6 +58,7 @@ import {
 	briefProblem,
 	CONFIRM,
 	decisionLines,
+	listItems,
 	MAX_ASKS,
 	openSlots,
 	proseWords,
@@ -690,13 +691,10 @@ export default function piMicro(pi: ExtensionAPI) {
 			check: Type.String({ description: "The shell command that runs the project's tests, e.g. python3 -m pytest -q" }),
 		}),
 		async execute(_id, params, signal, _onUpdate, ctx) {
-			const list = (v: unknown) =>
-				// Seen live: one string with typed "\n" (backslash, n) between the items, refused 10 times as "fewer than 2".
-				(Array.isArray(v) ? v.map(String) : typeof v === "string" ? v.split(/\n+|\\n/) : []).map((x) => x.replace(/^\s*(?:[-*]|C?\d+[.)])\s*/, "").trim()).filter(Boolean);
 			const draft: Brief = {
 				summary: params.summary.trim(),
-				criteria: list(params.criteria),
-				assumptions: list(params.assumptions),
+				criteria: listItems(params.criteria),
+				assumptions: listItems(params.assumptions),
 				...(state.answers?.length ? { decisions: decisionLines(state.answers) } : {}),
 				check: String(params.check ?? "").trim(),
 				by: ctx.hasUI ? "user" : "headless",
@@ -1413,8 +1411,10 @@ export default function piMicro(pi: ExtensionAPI) {
 			return { block: true, reason };
 		}
 		if (on("gates")) {
-			const blocked = gates.check(event.toolName, input);
-			if (blocked) {
+			const found = gates.check(event.toolName, input);
+			if (found) {
+				// Before the brief and the plan edit and write are not offered: a blocked model is shown the way on.
+				const blocked = now === "understand" || now === "plan" ? `${found} ${phaseLine(now, state, facts(), ctx.hasUI)}` : found;
 				log("gate_block", { tool: event.toolName, reason: blocked.slice(0, 160) });
 				return { block: true, reason: blocked };
 			}

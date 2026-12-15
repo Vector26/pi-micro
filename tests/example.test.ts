@@ -101,6 +101,22 @@ test("brief: criteria typed as one string with literal \\n between them are spli
 	assert.doesNotMatch(views[1], /Brief not accepted/);
 });
 
+test("brief (headless): a comment-only command is refused with the next move, and inline-numbered criteria are accepted (seen live: 19-minute stall)", async (t) => {
+	const { session, faux, events } = await harness(t);
+	const views: string[] = [];
+	const step = (fn: () => unknown) => ((ctx: Context) => (views.push(seen(ctx)), fn())) as never;
+	faux.setResponses([
+		step(() => call("bash", { command: "# I'll use the edit tool.\n" })),
+		step(() => call("brief", { summary: "Fix the upper bound so it never returns a lone surrogate.", criteria: "1. `f(\"a\\ud7ffb\", 2)` returns 'a\\ue000'. 2. All existing tests pass.", check: "python3 -m pytest -q" })),
+		step(() => say("ok")),
+	]);
+	await session.prompt("truncate_upper_bound_text_string can return a lone surrogate");
+	await session.agent.waitForIdle();
+	assert.match(views[1], /only comments, so it ran nothing[^\n]*UNDERSTAND: nobody can answer questions in this run[^\n]*call brief/);
+	assert.match(views[2], /Brief recorded/);
+	assert.ok(events().some((e) => e.event === "brief" && e.criteria === 2), "two criteria read from one numbered line");
+});
+
 test("plain question: word counts and quotes a rewrite leaves are removed (seen live)", () => {
 	const raw = 'Q: "If you try to grab a number that is not on your list, what should happen?" (16 words)\n1. "Just do nothing and stay quiet." (6 words)\n2. Show a note saying it did not work. (8 words)';
 	assert.deepEqual(parseQuestion(raw, 2), {

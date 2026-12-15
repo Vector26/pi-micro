@@ -83,12 +83,39 @@ export function proseWords(text: string): number {
 /** A command that runs tests: a test runner, or a script or target named for tests (test, spec, check, verify, tox, nox, bats). */
 const RUNS_TESTS = /test|spec|check|verify|tox|nox|bats/i;
 
+/**
+ * The items of a list the model sent as an array or as one string: one per line (a typed "\n" too), or numbered
+ * inline. Seen live: criteria "1. `f(x)` returns 'a'. 2. All tests pass." was read as one check and the brief was
+ * refused 9 times, a 19-minute stall.
+ */
+export function listItems(v: unknown): string[] {
+	const raw = Array.isArray(v) ? v.map(String) : typeof v === "string" ? v.split(/\n+|\\n/) : [];
+	return raw
+		.flatMap(inlineNumbered)
+		.map((x) => x.replace(/^\s*(?:[-*]|C?\d+[.)])\s*/, "").trim())
+		.filter(Boolean);
+}
+
+/** "1. a 2. b 3. c" -> ["1. a", "2. b", "3. c"]; splits only at the next number in order, so other numbers stay. */
+function inlineNumbered(item: string): string[] {
+	if (!/^\s*C?1[.)]\s/.test(item)) return [item];
+	const parts: string[] = [];
+	let rest = item;
+	for (let n = 2; ; n++) {
+		const m = new RegExp(`\\s(?=C?${n}[.)]\\s)`).exec(rest);
+		if (!m) break;
+		parts.push(rest.slice(0, m.index));
+		rest = rest.slice(m.index + 1);
+	}
+	return [...parts, rest];
+}
+
 export function briefProblem(summary: string, criteria: string[], check: string): string | null {
 	const n = wordCount(summary);
 	if (n < 5) return "summary: restate the request in your own words (at most 100 words).";
 	if (n > REPLY_WORDS) return `summary has ${n} words; keep it to ${REPLY_WORDS}.`;
 	if (criteria.length < 2) {
-		return "criteria: list at least 2 testable checks, one per requirement, e.g. `python3 todo.py done 99` prints `error: no task 99` and exits 2.";
+		return `criteria: ${criteria.length} check read; list at least 2 testable checks, one per requirement, each its own list item or line, e.g. \`python3 todo.py done 99\` prints \`error: no task 99\` and exits 2.`;
 	}
 	if (criteria.length > MAX_CRITERIA) return `criteria: ${criteria.length} is too many; merge related checks into at most ${MAX_CRITERIA}.`;
 	const long = criteria.findIndex((c) => wordCount(c) > CRITERION_WORDS);

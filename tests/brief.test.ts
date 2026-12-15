@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { briefProblem, proseWords, renderBrief, writesFiles } from "../extensions/lib/brief.ts";
+import { briefProblem, listItems, proseWords, renderBrief, writesFiles } from "../extensions/lib/brief.ts";
 
 test("brief: summary and testable criteria are required, both short", () => {
 	assert.match(briefProblem("todo", ["a", "b"], "pytest") ?? "", /restate the request/);
@@ -42,4 +42,21 @@ test("brief: before it, looking is allowed and changing is not", () => {
 		"FOO=1 tee log.txt",
 	])
 		assert.equal(writesFiles(c), true, c);
+});
+
+test("brief: list items come as an array, one per line, or numbered inline (seen live: refused 9 times as one check)", () => {
+	const live = "1. `truncate_upper_bound_text_string(\"a\\ud7ffb\", 2)` returns 'a\\ue000'. 2. `truncate_upper_bound_text_string` never returns a lone surrogate. 3. All existing tests in `tests/utils/test_truncate.py` pass.";
+	assert.deepEqual(listItems(live), [
+		"`truncate_upper_bound_text_string(\"a\\ud7ffb\", 2)` returns 'a\\ue000'.",
+		"`truncate_upper_bound_text_string` never returns a lone surrogate.",
+		"All existing tests in `tests/utils/test_truncate.py` pass.",
+	]);
+	assert.deepEqual(listItems("1) add works 2) list works"), ["add works", "list works"]);
+	assert.deepEqual(listItems("C1. add works C2. list works"), ["add works", "list works"]);
+	assert.deepEqual(listItems("1. skips to 0xE000 when 2 chars follow 2. tests pass"), ["skips to 0xE000 when 2 chars follow", "tests pass"], "only the next number in order splits");
+	assert.deepEqual(listItems("returns 2. then 3. more"), ["returns 2. then 3. more"], "no leading 1.: not a numbered list");
+	assert.deepEqual(listItems("- a\\n- b"), ["a", "b"]);
+	assert.deepEqual(listItems(["1. a", " b "]), ["a", "b"]);
+	assert.deepEqual(listItems(undefined), []);
+	assert.match(briefProblem("A todo CLI that stores tasks in a JSON file.", listItems("add works and list works"), "pytest") ?? "", /1 check read; .*each its own list item or line/);
 });

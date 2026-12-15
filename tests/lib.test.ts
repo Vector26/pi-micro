@@ -154,6 +154,13 @@ test("gates: third identical call blocked until state changes", () => {
 	assert.equal(g.check("bash", call), null, "an edit makes re-running legitimate");
 });
 
+test("gates: a bash command that is only comments is refused (seen live: sent 120 times while edit was not offered)", () => {
+	const g = new GateTracker(mkdtempSync(join(tmpdir(), "pim-")));
+	for (const c of ["# I'll use the edit tool.\n", "# a\n\n  # b", "", "   "]) assert.match(g.check("bash", { command: c }) ?? "", /only comments, so it ran nothing/, JSON.stringify(c));
+	assert.equal(g.check("bash", { command: "# list files\nls" }), null);
+	assert.equal(g.check("bash", { command: "echo '#'" }), null);
+});
+
 test("gates: error streak counts failing actions only", () => {
 	const g = new GateTracker(mkdtempSync(join(tmpdir(), "pim-")));
 	g.onResult("bash", { command: "make" }, false, "boom\n\nCommand exited with code 2");

@@ -116,6 +116,10 @@ export class GateTracker {
 				}
 			}
 		}
+		// Seen live: with edit not offered yet, the model sent `# I'll use the edit tool.` as bash 120 times.
+		if (tool === "bash" && onlyComments(String(input.command ?? ""))) {
+			return this.block("That command is only comments, so it ran nothing. Do the step itself: call the tool it needs.");
+		}
 		const fp = fingerprint(tool, input);
 		const seen = this.recent.filter((f) => f === fp).length;
 		if (seen >= 2) {
@@ -164,4 +168,9 @@ export class GateTracker {
 		const rel = (set: Set<string>) => new Set([...set].map((p) => relative(this.cwd, p) || p));
 		return { read: rel(this.readPaths), written: rel(this.written), edited: rel(this.edited) };
 	}
+}
+
+/** A shell command with no line to run: blank, or comments only. */
+export function onlyComments(cmd: string): boolean {
+	return !cmd.split("\n").some((l) => l.trim() && !l.trim().startsWith("#"));
 }
