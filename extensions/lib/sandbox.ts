@@ -28,12 +28,22 @@ export interface RunResult {
 	stderr: string;
 }
 
+function etcJava(): string[] {
+	try {
+		return readdirSync("/etc").filter((f) => /^java(-\d+-openjdk)?$/.test(f));
+	} catch {
+		return [];
+	}
+}
+
 /** The docker argv for one sandboxed command. Pure: everything is decided here, testable. */
 export function dockerArgs(spec: SandboxSpec, name: string, cwd: string, argv: string[], interactive: boolean, network = false): string[] {
 	const { uid, gid } = userInfo();
 	const pyUser = join(homedir(), ".local/lib/python3.12/site-packages");
 	const mounts: string[] = ["--mount", "type=bind,src=/usr,dst=/usr,readonly"];
 	for (const f of ETC_FILES) if (existsSync(`/etc/${f}`)) mounts.push("--mount", `type=bind,src=/etc/${f},dst=/etc/${f},readonly`);
+	// The JDK's conf/ and security files are symlinks into /etc/java-NN-openjdk (Debian, Ubuntu): without them java cannot start.
+	for (const f of etcJava()) mounts.push("--mount", `type=bind,src=/etc/${f},dst=/etc/${f},readonly`);
 	if (existsSync(pyUser)) mounts.push("--mount", `type=bind,src=${pyUser},dst=/opt/pyuser,readonly`);
 	mounts.push("--mount", `type=bind,src=${spec.workspace},dst=${spec.workspace}`);
 	// Git runs config and hooks on the HOST when the user later uses git here: never let the model write them.

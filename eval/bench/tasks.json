@@ -1,0 +1,56 @@
+[
+  {
+    "id": "iceberg-4701",
+    "repo": "https://github.com/apache/iceberg-python",
+    "mirror": "iceberg-python.git",
+    "gh": "apache/iceberg-python",
+    "fix_pr": 4704,
+    "issue": { "kind": "github", "number": 4701 },
+    "lang": "python"
+  },
+  {
+    "id": "iceberg-4756",
+    "repo": "https://github.com/apache/iceberg-python",
+    "mirror": "iceberg-python.git",
+    "gh": "apache/iceberg-python",
+    "fix_pr": 4757,
+    "issue": { "kind": "github", "number": 4756 },
+    "lang": "python"
+  },
+  {
+    "id": "iceberg-4514",
+    "repo": "https://github.com/apache/iceberg-python",
+    "mirror": "iceberg-python.git",
+    "gh": "apache/iceberg-python",
+    "fix_pr": 4516,
+    "issue": { "kind": "github", "number": 4514 },
+    "lang": "python"
+  },
+  {
+    "id": "iceberg-4284",
+    "repo": "https://github.com/apache/iceberg-python",
+    "mirror": "iceberg-python.git",
+    "gh": "apache/iceberg-python",
+    "fix_pr": 4285,
+    "issue": { "kind": "github", "number": 4284 },
+    "lang": "python"
+  },
+  {
+    "id": "lang-1840",
+    "repo": "https://github.com/apache/commons-lang",
+    "mirror": "commons-lang.git",
+    "gh": "apache/commons-lang",
+    "fix_pr": 1889,
+    "issue": { "kind": "jira", "key": "LANG-1840" },
+    "lang": "java"
+  },
+  {
+    "id": "lang-1845",
+    "repo": "https://github.com/apache/commons-lang",
+    "mirror": "commons-lang.git",
+    "gh": "apache/commons-lang",
+    "fix_pr": 1918,
+    "issue": { "kind": "jira", "key": "LANG-1845" },
+    "lang": "java"
+  }
+]

@@ -3,7 +3,7 @@
  * parameters: short thinking, few full tool outputs, early compaction.
  */
 
-export const LAYERS = ["anchor", "watchdog", "aging", "compact", "gates", "knowledge", "grammar", "syntax", "rollback", "mutants", "ask", "scout", "research", "claims"] as const;
+export const LAYERS = ["anchor", "watchdog", "aging", "compact", "gates", "knowledge", "grammar", "syntax", "rollback", "mutants", "ask", "scout", "research", "claims", "index"] as const;
 export type Layer = (typeof LAYERS)[number];
 
 export interface MicroConfig {
@@ -31,6 +31,9 @@ export interface MicroConfig {
 	webHeadless: boolean;
 	/** URL substrings the research tool never fetches or shows. */
 	webDeny: string[];
+	/** OpenAI-style embeddings endpoint for the code index ("" = BM25 and the graph only), and its model. */
+	embedUrl: string;
+	embedModel: string;
 }
 
 function num(env: NodeJS.ProcessEnv, key: string, fallback: number): number {
@@ -57,5 +60,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): MicroConfig {
 		searchUrl: env.PI_MICRO_SEARCH_URL ?? "",
 		webHeadless: env.PI_MICRO_WEB === "1",
 		webDeny: (env.PI_MICRO_WEB_DENY ?? "").split(",").map((s) => s.trim()).filter(Boolean),
+		embedUrl: env.PI_MICRO_EMBED_URL ?? "",
+		embedModel: env.PI_MICRO_EMBED_MODEL ?? "embed",
 	};
 }

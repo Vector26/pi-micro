@@ -72,6 +72,21 @@ import { type CheckResult, type CheckRunner, checkTimeout, sandboxRunner } from 
 import { changedSince, checkpoint, type Exec, listCheckpoints, restoreFiles } from "./lib/checkpoint.ts";
 import { addLessons, type Knowledge, knowledgePath, knowledgePrompt, lessonsIn, readKnowledge, writeKnowledge } from "./lib/knowledge.ts";
 import { badCitations, missingRefs, refsNote, unsourcedUrls } from "./lib/claims.ts";
+import {
+	buildIndex,
+	type CodeIndex,
+	defsOf,
+	embed,
+	embedChunks,
+	enclosing,
+	hitLine,
+	indexPath,
+	loadIndex,
+	localize,
+	saveIndex,
+	searchIndex,
+	usesOf,
+} from "./lib/index.ts";
 import { mutantBlock, survivors } from "./lib/mutate.ts";
 import { runInSandbox, workspaceFile } from "./lib/sandbox.ts";
 import { scoutProblem, scoutPrompt, searchHits } from "./lib/scout.ts";
@@ -232,6 +247,11 @@ export default function piMicro(pi: ExtensionAPI) {
 	let rollbacks = 0;
 	let resetView = false; // after a rollback the next call starts from a fresh view
 	let idleCalls = 0; // tool calls since the last file change
+	// code index (lib/index.ts): built lazily, rebuilt for changed files after the workspace changes
+	let codeIndex: CodeIndex | undefined;
+	let indexFile = "";
+	let indexStale = true;
+	let localized = { goal: "", line: "" };
 	/** File text before an edit, by tool call id, for the syntax gate's undo. */
 	const preEdit = new Map<string, string>();
 
@@ -449,6 +469,10 @@ export default function piMicro(pi: ExtensionAPI) {
 		hasTests = hasTestFiles(ctx.cwd, state.brief?.check);
 		manifests = readManifests(ctx.cwd);
 		knowledgeFile = knowledgePath(ctx.cwd);
+		indexFile = indexPath(ctx.cwd);
+		codeIndex = undefined;
+		indexStale = true;
+		localized = { goal: "", line: "" };
 		knowledge = readKnowledge(knowledgeFile);
 		log("session_start", { goal: state.goal.slice(0, 200), agenda: state.agenda.length, off: [...cfg.off] });
 		status(ctx);
@@ -695,9 +719,13 @@ export default function piMicro(pi: ExtensionAPI) {
 			const terms = (Array.isArray(params.terms) ? params.terms.map(String) : String(params.terms ?? "").split(/[,\n]/)).map((t) => t.trim()).filter(Boolean);
 			const problem = scoutProblem(question, terms);
 			if (problem) throw new Error(`[pi-micro] Scout not sent: ${problem}`);
-			const hits = await searchHits(sandboxExec, ctx.cwd, terms);
+			let hits = await searchHits(sandboxExec, ctx.cwd, terms);
+			const n = hits ? hits.split("\n").length : 0;
+			if (on("index")) {
+				const ranked = searchIndex(ctx.cwd, await currentIndex(ctx.cwd, signal), `${question} ${terms.join(" ")}`, 6).map(hitLine);
+				if (ranked.length) hits = `${hits}${hits ? "\n" : ""}CODE INDEX (most related definitions, file:start-end):\n${ranked.join("\n")}`;
+			}
 			if (!hits) return { content: [{ type: "text", text: `No hits for ${terms.join(", ")}. Search for other names (read a likely file, or ls).` }], details: { hits: 0 } };
-			const n = hits.split("\n").length;
 			let answer = "";
 			try {
 				answer = await freshAnswer(ctx, scoutPrompt(question, hits), signal);
@@ -715,6 +743,72 @@ export default function piMicro(pi: ExtensionAPI) {
 	});
 
 	let webAllowed: boolean | undefined; // UI: the user's answer, asked once per session
+
+	/** The project's code index, current with the workspace (only changed files are re-read). */
+	async function currentIndex(cwd: string, signal?: AbortSignal): Promise<CodeIndex> {
+		if (codeIndex && !indexStale) return codeIndex;
+		const r = buildIndex(cwd, codeIndex ?? loadIndex(indexFile));
+		codeIndex = r.index;
+		indexStale = false;
+		const embedded = cfg.embedUrl ? await embedChunks(cwd, codeIndex, cfg.embedUrl, cfg.embedModel, signal) : false;
+		if (r.changed || embedded) {
+			try {
+				saveIndex(indexFile, codeIndex);
+			} catch {
+				/* the index is a cache: losing it costs a rebuild */
+			}
+		}
+		log("index", { files: Object.keys(codeIndex.files).length, changed: r.changed, vectors: Object.keys(codeIndex.vectors ?? {}).length });
+		return codeIndex;
+	}
+
+	async function queryVector(text: string, signal?: AbortSignal): Promise<number[] | undefined> {
+		if (!cfg.embedUrl) return undefined;
+		try {
+			return (await embed(cfg.embedUrl, cfg.embedModel, [text], signal))[0];
+		} catch {
+			return undefined;
+		}
+	}
+
+	pi.registerTool({
+		name: "lookup",
+		label: "Lookup",
+		description:
+			"The project's code index, kept current by the harness (no guessing): op=search query=<words> lists the functions and classes most related; " +
+			"op=def name=<symbol> where it is defined; op=refs every use; op=callers who calls it (and from which function); op=tests the test lines that use it.",
+		promptSnippet: "lookup: code index (search / def / refs / callers / tests)",
+		parameters: Type.Object({
+			op: StringEnum(["search", "def", "refs", "callers", "tests"] as const),
+			query: Type.Optional(Type.String({ description: "op=search: what you are looking for, in words or identifiers" })),
+			name: Type.Optional(Type.String({ description: "op=def/refs/callers/tests: a symbol name, e.g. appendDetail or Schema.select" })),
+		}),
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const index = await currentIndex(ctx.cwd, signal);
+			const name = String(params.name ?? "").trim();
+			let lines: string[];
+			if (params.op === "search") {
+				const q = String(params.query ?? name).trim();
+				if (!q) throw new Error("[pi-micro] lookup op=search needs query=<words>");
+				lines = searchIndex(ctx.cwd, index, q, 10, await queryVector(q, signal)).map(hitLine);
+			} else {
+				if (!/^[\w$.]+$/.test(name)) throw new Error(`[pi-micro] lookup op=${params.op} needs name=<symbol> (letters, digits, _ and .)`);
+				if (params.op === "def") lines = defsOf(index, name).map(hitLine);
+				else if (params.op === "tests") lines = usesOf(ctx.cwd, index, name, false, "tests");
+				else {
+					lines = usesOf(ctx.cwd, index, name, params.op === "callers");
+					if (params.op === "callers") lines = lines.map((l) => {
+						const [file, line] = l.split(":");
+						const fn = enclosing(index, file, Number(line));
+						return fn ? `${l}   [in ${fn}]` : l;
+					});
+				}
+			}
+			log("lookup", { op: params.op, n: lines.length });
+			const text = lines.length ? lines.join("\n") : `Nothing found for ${params.op} ${name || params.query}. ${params.op === "search" ? "Try other words." : "Check the spelling, or op=search."}`;
+			return { content: [{ type: "text", text }], details: { n: lines.length } };
+		},
+	});
 
 	/** A fresh-context answer from one prompt (scout, research): the main context only sees what comes back. */
 	async function freshAnswer(ctx: ExtensionContext, prompt: string, signal: AbortSignal | undefined): Promise<string> {
@@ -887,6 +981,17 @@ export default function piMicro(pi: ExtensionAPI) {
 			return { messages: messages as never };
 		}
 		const now = phase();
+		// Where the request most likely lives, measured once per goal: a weak model starts reading there.
+		if (on("index") && (now === "understand" || now === "plan")) {
+			if (localized.goal !== state.goal) {
+				try {
+					localized = { goal: state.goal, line: localize(ctx.cwd, await currentIndex(ctx.cwd), state.goal) };
+				} catch {
+					localized = { goal: state.goal, line: "" };
+				}
+			}
+			if (localized.line) parts.push(localized.line);
+		}
 		if (on("anchor")) {
 			const refused = gates.blocks >= 3 ? " · Several calls were refused: do what this line says, or agenda op=block with the reason." : "";
 			parts.push(`[pi-micro] GOAL: «${clip(state.goal, 160)}»${now ? ` · ${phaseLine(now, state, facts(), ctx.hasUI)}${refused}` : ""}`);
@@ -1103,7 +1208,10 @@ export default function piMicro(pi: ExtensionAPI) {
 		const input = event.input as Record<string, unknown>;
 		const before = phase();
 		const changed = gates.onResult(event.toolName, input, event.isError, text);
-		if (changed) changedSinceNudge = true;
+		if (changed) {
+			changedSinceNudge = true;
+			indexStale = true;
+		}
 		idleCalls = changed ? 0 : idleCalls + 1;
 		if (event.toolName === "bash" && gates.errorStreak >= 2) {
 			state = addFailed(state, `\`${String(input.command ?? "").slice(0, 90)}\` -> ${text.trim().split("\n").pop()?.slice(0, 60) ?? "error"}`);

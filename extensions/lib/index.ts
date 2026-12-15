@@ -1,0 +1,381 @@
+/**
+ * A per-project code index the harness builds and keeps current, so a weak model can find code instead of guessing.
+ *
+ *   graph   definitions (classes, functions, methods, with line ranges), the identifiers each file uses, the calls it
+ *           makes and the modules it imports: def / refs / callers / tests-that-touch-it are lookups, not reasoning
+ *   lexical BM25 over every definition's text, identifiers split (camelCase, snake_case): "where is the null check
+ *           for map values" ranks MultilineRecursiveToStringStyle.appendDetail first, deterministically
+ *   vectors optional (PI_MICRO_EMBED_URL, an OpenAI-style /v1/embeddings endpoint): chunk embeddings cached by
+ *           content hash, fused with BM25 by reciprocal rank
+ * Built by parsing on the host (regexes; Python by indentation, brace languages by braces), only files whose size or
+ * mtime changed are re-read. Stored outside the project (PI_MICRO_INDEX_DIR), so a cloned repository cannot plant one.
+ * Fails open: an unreadable file is skipped, a failed embedding call means BM25 only.
+ */
+import { createHash } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { extname, join } from "node:path";
+import { isCodePath, isTestPath } from "./flow.ts";
+
+export interface Sym {
+	name: string;
+	kind: "class" | "function" | "method";
+	line: number;
+	end: number;
+	parent?: string;
+}
+
+export interface FileEntry {
+	mtime: number;
+	size: number;
+	syms: Sym[];
+	/** Identifiers the file uses (deduplicated). */
+	idents: string[];
+	/** Names it calls: `name(`. */
+	calls: string[];
+	imports: string[];
+}
+
+export interface CodeIndex {
+	version: 1;
+	files: Record<string, FileEntry>;
+	/** Chunk embeddings by content hash (only with an embedding endpoint). */
+	vectors?: Record<string, number[]>;
+}
+
+const SKIP = new Set(["node_modules", ".git", "__pycache__", ".venv", "venv", ".m2repo", ".maven", "target", "dist", "build", ".pytest_cache", ".mypy_cache", ".tox"]);
+const MAX_FILE = 1_000_000;
+const MAX_FILES = 20_000;
+const KEYWORDS = new Set(
+	"if for while switch return new catch try else elif def class import from with as pass raise yield lambda async await not and or in is none true false null this self super public private protected static final void int long boolean double float char byte short var let const function throw throws extends implements interface enum record package print assert del global nonlocal continue break case default do instanceof synchronized".split(" "),
+);
+
+export function indexPath(ws: string, env: NodeJS.ProcessEnv = process.env): string {
+	const dir = env.PI_MICRO_INDEX_DIR || join(homedir(), ".local/state/pi-micro/index");
+	return join(dir, `${createHash("sha256").update(ws).digest("hex").slice(0, 16)}.json`);
+}
+
+/** Lower-case words of an identifier or text: `appendDetail` -> append, detail; `noNull_elements` -> no, null, elements. */
+/** Syntax noise only: words such as null, none, new or return carry meaning in a bug report and stay searchable. */
+const NOISE = new Set("def self this public private protected static final void class import from package the and for with".split(" "));
+
+export function words(text: string): string[] {
+	return text
+		.replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+		.replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+		.toLowerCase()
+		.split(/[^a-z0-9]+/)
+		.filter((w) => w.length >= 2 && !NOISE.has(w));
+}
+
+/** End line of a block that starts at `start` (1-based): by indentation (Python) or by braces. */
+function blockEnd(lines: string[], start: number, python: boolean): number {
+	if (python) {
+		const indent = /^\s*/.exec(lines[start - 1])?.[0].length ?? 0;
+		let end = start;
+		for (let i = start; i < lines.length; i++) {
+			const l = lines[i];
+			if (!l.trim() || /^\s*#/.test(l)) continue;
+			if ((/^\s*/.exec(l)?.[0].length ?? 0) <= indent && !/^\s*[)\]}]/.test(l)) break;
+			end = i + 1;
+		}
+		return end;
+	}
+	let depth = 0;
+	let opened = false;
+	for (let i = start - 1; i < lines.length; i++) {
+		for (const ch of lines[i].replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/.*$/g, "")) {
+			if (ch === "{") {
+				depth++;
+				opened = true;
+			} else if (ch === "}") depth--;
+		}
+		if (opened && depth <= 0) return i + 1;
+		if (!opened && i - start > 3) return start; // a declaration without a body (abstract, interface)
+	}
+	return lines.length;
+}
+
+const JAVA_METHOD = /^\s*(?:(?:public|private|protected|static|final|abstract|synchronized|native|default|override|suspend|open|internal)\s+)*(?:<[^>]+>\s+)?(?:[\w$.<>[\],?]+\s+)+([a-zA-Z_$][\w$]*)\s*\([^;{]*(?:\{|$)/;
+
+/** Definitions in one file. */
+export function symbolsOf(text: string, path: string): Sym[] {
+	const python = extname(path) === ".py";
+	const lines = text.split("\n");
+	const out: Sym[] = [];
+	const stack: { name: string; end: number }[] = [];
+	lines.forEach((l, i) => {
+		const n = i + 1;
+		while (stack.length && stack[stack.length - 1].end < n) stack.pop();
+		const parent = stack[stack.length - 1]?.name;
+		let m: RegExpExecArray | null;
+		if (python) {
+			if ((m = /^\s*class\s+(\w+)/.exec(l))) {
+				const end = blockEnd(lines, n, true);
+				out.push({ name: m[1], kind: "class", line: n, end, ...(parent ? { parent } : {}) });
+				stack.push({ name: m[1], end });
+			} else if ((m = /^\s*(?:async\s+)?def\s+(\w+)\s*\(/.exec(l))) {
+				out.push({ name: m[1], kind: parent ? "method" : "function", line: n, end: blockEnd(lines, n, true), ...(parent ? { parent } : {}) });
+			}
+			return;
+		}
+		if ((m = /\b(?:class|interface|enum|record|struct|trait|object)\s+([A-Z_$][\w$]*)/.exec(l)) && !/^\s*(\/\/|\*|\/\*)/.test(l)) {
+			const end = blockEnd(lines, n, false);
+			out.push({ name: m[1], kind: "class", line: n, end, ...(parent ? { parent } : {}) });
+			stack.push({ name: m[1], end });
+		} else if ((m = /\bfunction\s+([\w$]+)\s*\(/.exec(l) ?? /^\s*(?:pub\s+)?fn\s+(\w+)/.exec(l) ?? /^func\s+(?:\([^)]*\)\s*)?(\w+)\s*\(/.exec(l) ?? JAVA_METHOD.exec(l))) {
+			if (KEYWORDS.has(m[1]) || /^\s*(return|new|throw|else)\b/.test(l)) return;
+			out.push({ name: m[1], kind: parent ? "method" : "function", line: n, end: blockEnd(lines, n, false), ...(parent ? { parent } : {}) });
+		}
+	});
+	return out;
+}
+
+export function entryOf(text: string, path: string, mtime: number, size: number): FileEntry {
+	const code = text.replace(/"""[\s\S]*?"""|'''[\s\S]*?'''/g, " ");
+	const idents = new Set<string>();
+	for (const m of code.matchAll(/[A-Za-z_$][\w$]{2,}/g)) if (!KEYWORDS.has(m[0].toLowerCase())) idents.add(m[0]);
+	const calls = new Set<string>();
+	for (const m of code.matchAll(/([A-Za-z_$][\w$]*)\s*\(/g)) if (!KEYWORDS.has(m[1].toLowerCase())) calls.add(m[1]);
+	const imports = new Set<string>();
+	for (const m of code.matchAll(/^\s*(?:from\s+([\w.]+)\s+import|import\s+(?:static\s+)?([\w.]+))/gm)) imports.add(m[1] ?? m[2]);
+	return { mtime, size, syms: symbolsOf(text, path), idents: [...idents], calls: [...calls], imports: [...imports] };
+}
+
+function walk(ws: string, rel = "", out: string[] = []): string[] {
+	let entries: import("node:fs").Dirent[];
+	try {
+		entries = readdirSync(join(ws, rel), { withFileTypes: true });
+	} catch {
+		return out;
+	}
+	for (const e of entries) {
+		if (out.length >= MAX_FILES || SKIP.has(e.name) || e.name.startsWith(".")) continue;
+		const p = rel ? `${rel}/${e.name}` : e.name;
+		if (e.isDirectory()) walk(ws, p, out);
+		else if (e.isFile() && isCodePath(p)) out.push(p);
+	}
+	return out;
+}
+
+/** The index for `ws`, re-reading only files whose size or mtime changed since `prev`. */
+export function buildIndex(ws: string, prev?: CodeIndex): { index: CodeIndex; changed: number } {
+	const files: Record<string, FileEntry> = {};
+	let changed = 0;
+	for (const p of walk(ws)) {
+		try {
+			const st = statSync(join(ws, p));
+			if (st.size > MAX_FILE) continue;
+			const old = prev?.files[p];
+			if (old && old.mtime === st.mtimeMs && old.size === st.size) {
+				files[p] = old;
+				continue;
+			}
+			files[p] = entryOf(readFileSync(join(ws, p), "utf8"), p, st.mtimeMs, st.size);
+			changed++;
+		} catch {
+			/* unreadable: skipped */
+		}
+	}
+	if (prev && Object.keys(prev.files).some((p) => !files[p])) changed++;
+	return { index: { version: 1, files, ...(prev?.vectors ? { vectors: prev.vectors } : {}) }, changed };
+}
+
+export function loadIndex(file: string): CodeIndex | undefined {
+	try {
+		const d = JSON.parse(readFileSync(file, "utf8")) as CodeIndex;
+		return d.version === 1 && d.files ? d : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export function saveIndex(file: string, index: CodeIndex): void {
+	mkdirSync(join(file, ".."), { recursive: true });
+	writeFileSync(file, JSON.stringify(index));
+}
+
+export interface Chunk {
+	file: string;
+	sym: Sym;
+	key: string;
+}
+
+/** One chunk per definition (methods inside classes too; a class chunk is its header, not its whole body). */
+export function chunks(index: CodeIndex): Chunk[] {
+	return Object.entries(index.files).flatMap(([file, e]) => e.syms.map((sym) => ({ file, sym, key: `${file}:${sym.line}` })));
+}
+
+function chunkText(ws: string, c: Chunk, cache: Map<string, string[]>): string {
+	let lines = cache.get(c.file);
+	if (!lines) {
+		try {
+			lines = readFileSync(join(ws, c.file), "utf8").split("\n");
+		} catch {
+			lines = [];
+		}
+		cache.set(c.file, lines);
+	}
+	const end = c.sym.kind === "class" ? Math.min(c.sym.end, c.sym.line + 15) : Math.min(c.sym.end, c.sym.line + 200);
+	return `${c.file} ${c.sym.parent ?? ""} ${c.sym.name}\n${lines.slice(c.sym.line - 1, end).join("\n")}`;
+}
+
+export interface Hit {
+	file: string;
+	line: number;
+	end: number;
+	name: string;
+	kind: string;
+	score: number;
+}
+
+/** BM25 over the definitions (+ vectors when given), best first. */
+const tokenized = new WeakMap<CodeIndex, { all: Chunk[]; docs: string[][]; texts: string[] }>();
+
+/** The index's chunks with their words, computed once per index object (a rebuilt index is a new object). */
+function corpus(ws: string, index: CodeIndex) {
+	let c = tokenized.get(index);
+	if (!c) {
+		const all = chunks(index);
+		const cache = new Map<string, string[]>();
+		const texts = all.map((x) => chunkText(ws, x, cache));
+		c = { all, texts, docs: texts.map(words) };
+		tokenized.set(index, c);
+	}
+	return c;
+}
+
+export function searchIndex(ws: string, index: CodeIndex, query: string, k = 8, queryVector?: number[]): Hit[] {
+	const { all, docs, texts } = corpus(ws, index);
+	const q = [...new Set(words(query))];
+	if (!q.length || !docs.length) return [];
+	const N = docs.length;
+	const avg = docs.reduce((n, d) => n + d.length, 0) / N;
+	const df = new Map<string, number>();
+	for (const d of docs) for (const w of new Set(d)) if (q.includes(w)) df.set(w, (df.get(w) ?? 0) + 1);
+	const bm25 = docs.map((d, i) => {
+		const tf = new Map<string, number>();
+		for (const w of d) if (df.has(w)) tf.set(w, (tf.get(w) ?? 0) + 1);
+		let s = 0;
+		for (const w of q) {
+			const f = tf.get(w) ?? 0;
+			if (!f) continue;
+			const idf = Math.log(1 + (N - (df.get(w) ?? 0) + 0.5) / ((df.get(w) ?? 0) + 0.5));
+			s += (idf * f * 2.2) / (f + 1.2 * (0.25 + 0.75 * (d.length / avg)));
+		}
+		// The definition's own name counts double: "appendDetail null map" should land on appendDetail.
+		for (const w of words(all[i].sym.name)) if (q.includes(w)) s *= 1.3;
+		return s;
+	});
+	let order = bm25.map((s, i) => [i, s] as const).filter(([, s]) => s > 0);
+	if (queryVector && index.vectors) {
+		// Reciprocal rank fusion of the lexical and the vector ranking.
+		const cos = all.map((_c, i) => {
+			const v = index.vectors?.[chunkHash(texts[i].slice(0, 2000))];
+			return [i, v ? cosine(queryVector, v) : -1] as const;
+		});
+		const rank = (list: (readonly [number, number])[]) => new Map([...list].sort((a, b) => b[1] - a[1]).map(([i], r) => [i, r]));
+		const r1 = rank(order);
+		const r2 = rank(cos.filter(([, s]) => s > -1));
+		const ids = new Set([...r1.keys(), ...[...r2.entries()].filter(([, r]) => r < 50).map(([i]) => i)]);
+		order = [...ids].map((i) => [i, (r1.has(i) ? 1 / (60 + (r1.get(i) ?? 0)) : 0) + (r2.has(i) ? 1 / (60 + (r2.get(i) ?? 0)) : 0)] as const);
+	}
+	return order
+		.sort((a, b) => b[1] - a[1])
+		.slice(0, k)
+		.map(([i, s]) => ({ file: all[i].file, line: all[i].sym.line, end: all[i].sym.end, name: all[i].sym.parent ? `${all[i].sym.parent}.${all[i].sym.name}` : all[i].sym.name, kind: all[i].sym.kind, score: Number(s.toFixed(3)) }));
+}
+
+function cosine(a: number[], b: number[]): number {
+	let d = 0;
+	let x = 0;
+	let y = 0;
+	for (let i = 0; i < Math.min(a.length, b.length); i++) {
+		d += a[i] * b[i];
+		x += a[i] * a[i];
+		y += b[i] * b[i];
+	}
+	return x && y ? d / Math.sqrt(x * y) : 0;
+}
+
+export function chunkHash(text: string): string {
+	return createHash("sha1").update(text).digest("hex").slice(0, 16);
+}
+
+/** Embeds the chunks that have no cached vector (OpenAI-style endpoint). Fails open: returns false. */
+export async function embedChunks(ws: string, index: CodeIndex, url: string, model: string, signal?: AbortSignal): Promise<boolean> {
+	const texts = corpus(ws, index).texts.map((t) => t.slice(0, 2000));
+	const vectors = index.vectors ?? {};
+	const missing = [...new Set(texts.filter((t) => !vectors[chunkHash(t)]))];
+	try {
+		for (let i = 0; i < missing.length; i += 32) {
+			const batch = missing.slice(i, i + 32);
+			const got = await embed(url, model, batch, signal);
+			batch.forEach((t, j) => {
+				if (got[j]) vectors[chunkHash(t)] = got[j];
+			});
+		}
+		const live = new Set(texts.map(chunkHash));
+		index.vectors = Object.fromEntries(Object.entries(vectors).filter(([h]) => live.has(h)));
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+export async function embed(url: string, model: string, input: string[], signal?: AbortSignal): Promise<number[][]> {
+	const res = await fetch(`${url.replace(/\/$/, "")}/embeddings`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ model, input }),
+		signal: signal ?? AbortSignal.timeout(60_000),
+	});
+	if (!res.ok) throw new Error(`embeddings: HTTP ${res.status}`);
+	const data = (await res.json()) as { data?: { embedding: number[]; index?: number }[] };
+	return (data.data ?? []).sort((a, b) => (a.index ?? 0) - (b.index ?? 0)).map((d) => d.embedding);
+}
+
+/** Where `name` is defined. */
+export function defsOf(index: CodeIndex, name: string): Hit[] {
+	return Object.entries(index.files).flatMap(([file, e]) =>
+		e.syms.filter((s) => s.name === name || `${s.parent}.${s.name}` === name).map((s) => ({ file, line: s.line, end: s.end, name: s.parent ? `${s.parent}.${s.name}` : s.name, kind: s.kind, score: 1 })),
+	);
+}
+
+/** file:line of every use of `name` (calls only when `callsOnly`), in files whose index says they use it. */
+export function usesOf(ws: string, index: CodeIndex, name: string, callsOnly = false, scope: "all" | "tests" = "all", max = 40): string[] {
+	const bare = name.split(".").pop() ?? name;
+	const re = new RegExp(`(?<![\\w$])${bare.replace(/\$/g, "\\$")}${callsOnly ? "\\s*\\(" : "(?![\\w$])"}`);
+	const def = new RegExp(`^\\s*(?:(?:async\\s+)?def|class)\\s+${bare}\\b`);
+	const out: string[] = [];
+	for (const [file, e] of Object.entries(index.files)) {
+		if (!(callsOnly ? e.calls : e.idents).includes(bare)) continue;
+		if (scope === "tests" && !isTestPath(file)) continue;
+		let lines: string[];
+		try {
+			lines = readFileSync(join(ws, file), "utf8").split("\n");
+		} catch {
+			continue;
+		}
+		lines.forEach((l, i) => {
+			if (out.length < max && re.test(l) && !def.test(l)) out.push(`${file}:${i + 1}: ${l.trim().slice(0, 120)}`);
+		});
+	}
+	return out;
+}
+
+/** The innermost definition containing `line` in `file`, e.g. for naming the caller of a use. */
+export function enclosing(index: CodeIndex, file: string, line: number): string | undefined {
+	const s = (index.files[file]?.syms ?? []).filter((x) => x.line <= line && x.end >= line).sort((a, b) => a.end - a.line - (b.end - b.line))[0];
+	return s ? (s.parent ? `${s.parent}.${s.name}` : s.name) : undefined;
+}
+
+export function hitLine(h: Hit): string {
+	return `${h.file}:${h.line}-${h.end} ${h.kind} ${h.name}`;
+}
+
+/** The request's most related code, for the UNDERSTAND/PLAN pin. */
+export function localize(ws: string, index: CodeIndex, request: string, k = 5): string {
+	const hits = searchIndex(ws, index, request, k);
+	return hits.length ? `[pi-micro index] Code most related to the request (the harness's code index; read before deciding): ${hits.map(hitLine).join(" | ")}` : "";
+}

@@ -40,7 +40,7 @@ export function phaseOf(s: MicroState, f: FlowFacts): Phase | null {
 	return f.reviewed ? "done" : "review";
 }
 
-const READ_ONLY = ["read", "bash", "grep", "find", "ls", "propose_action", "scout", "research"];
+const READ_ONLY = ["read", "bash", "grep", "find", "ls", "propose_action", "scout", "research", "lookup"];
 /** Tools the model is shown per phase (null: all). Fewer choices, fewer wrong turns. */
 export const TOOLS_FOR: Record<Phase, string[] | null> = {
 	understand: [...READ_ONLY, "ask", "brief", "clone"],
