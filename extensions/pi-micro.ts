@@ -640,7 +640,8 @@ export default function piMicro(pi: ExtensionAPI) {
 					log("gate_block", { tool: "agenda", reason: "no test" });
 					throw new Error(
 						"[pi-micro gate] Not closed: TEST comes first. Write a test that fails until this step works; the harness closes the step when it passes. " +
-							"If this step cannot have a test, close it with op=block and the reason.",
+							"If an earlier step already made this work, write or extend a test for it anyway (it may pass at once), then close it with op=done. " +
+							"Only a step that truly cannot have a test is closed with op=block and the reason; a blocked step is reported to the user as not done.",
 					);
 				}
 			}
@@ -682,7 +683,8 @@ export default function piMicro(pi: ExtensionAPI) {
 		}),
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			const list = (v: unknown) =>
-				(Array.isArray(v) ? v.map(String) : typeof v === "string" ? v.split(/\n+/) : []).map((x) => x.replace(/^\s*(?:[-*]|C?\d+[.)])\s*/, "").trim()).filter(Boolean);
+				// Seen live: one string with typed "\n" (backslash, n) between the items, refused 10 times as "fewer than 2".
+				(Array.isArray(v) ? v.map(String) : typeof v === "string" ? v.split(/\n+|\\n/) : []).map((x) => x.replace(/^\s*(?:[-*]|C?\d+[.)])\s*/, "").trim()).filter(Boolean);
 			const draft: Brief = {
 				summary: params.summary.trim(),
 				criteria: list(params.criteria),
@@ -695,7 +697,8 @@ export default function piMicro(pi: ExtensionAPI) {
 			if (problem) throw new Error(`[pi-micro] Brief not accepted: ${problem}`);
 			// A user who does not program confirms a plan by its gist; the exact use (names, commands, outputs) only comes
 			// from an example in their own words. Asked once per goal, before the first brief, unless they gave one already.
-			if (ctx.hasUI && on("plain") && !exampleAsked && !(state.answers ?? []).some((a) => a.slot === "done_when")) {
+			// Asked even after a done_when question: seen live, "Everything works exactly as it should." settled nothing.
+			if (ctx.hasUI && on("plain") && !exampleAsked) {
 				exampleAsked = true;
 				const words = ((await ctx.ui.input(EXAMPLE_QUESTION, "", { timeout: 600_000, signal })) ?? "").trim();
 				if (words) {

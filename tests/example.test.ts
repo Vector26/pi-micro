@@ -81,3 +81,17 @@ test("plain brief: when no rewrite is usable the person sees their own request, 
 	assert.deepEqual(r.tries, ["empty", "meta", "facts", "fallback"]);
 	assert.ok(r.share <= JARGON_MAX);
 });
+
+test("brief: criteria typed as one string with literal \\n between them are split (seen live: refused 10 times)", async (t) => {
+	const { session, faux } = await harness(t);
+	const views: string[] = [];
+	const step = (fn: () => unknown) => ((ctx: Context) => (views.push(seen(ctx)), fn())) as never;
+	faux.setResponses([
+		step(() => call("brief", { summary: "A shopping list program that keeps items in a file.", criteria: "- `python3 shop.py add milk` stores milk\\n- `python3 shop.py list` prints milk", check: "python3 -m pytest -q" })),
+		step(() => say("ok")),
+	]);
+	await session.prompt("I want a small program to keep my shopping list");
+	await session.agent.waitForIdle();
+	assert.match(views[1], /Brief recorded/);
+	assert.doesNotMatch(views[1], /Brief not accepted/);
+});
