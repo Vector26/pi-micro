@@ -120,7 +120,7 @@ def make_env(t, seed):
         shutil.copytree(MAVEN_DIST, seed / ".maven", symlinks=True)
         # A self-contained JDK (symlinks into /etc resolved): the sandbox of every variant can run it as it is.
         jdk = Path(os.path.realpath(shutil.which("java"))).parent.parent
-        sh(["cp", "-rL", str(jdk), str(seed / ".jdk")])
+        shutil.copytree(jdk, seed / ".jdk", symlinks=False, ignore_dangling_symlinks=True)
         mvn = seed / ".maven/bin/mvn"
         mvn.write_text(mvn.read_text().replace("#!/bin/sh\n", '#!/bin/sh\n[ -n "$JAVA_HOME" ] || JAVA_HOME="$(cd "$(dirname "$0")/../../.jdk" && pwd)"; export JAVA_HOME\n', 1))
         sh(f".maven/bin/mvn -q -Dmaven.repo.local=.m2repo {MVN_SKIPS} dependency:go-offline test-compile", cwd=seed, timeout=3600)
