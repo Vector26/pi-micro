@@ -49,7 +49,11 @@ ENV_DIRS = [".venv", ".m2repo", ".maven", ".jdk"]
 MAVEN_DIST = STATE / "tools" / "apache-maven-3.9.11"
 MVN_SKIPS = "-Drat.skip -Djacoco.skip -Dcheckstyle.skip -Dspotbugs.skip -Dpmd.skip -Djapicmp.skip -Danimal.sniffer.skip -Dmaven.javadoc.skip -Dcyclonedx.skip -Dmoditect.skip -Denforcer.skip"
 MVN = f".maven/bin/mvn -o -q -Dmaven.repo.local=.m2repo {MVN_SKIPS}"
-PY_TEST = "env -u PYTHONPATH .venv/bin/python -m pytest -q -p no:cacheprovider"
+# pyiceberg's compiled Avro decoder is built by its install step; here the code runs from the source tree, so every
+# manifest read warns "Falling back to pure Python Avro decoder" and filterwarnings = error turns that into a failure.
+# Seen 2026-12-18: 135 of 194 tests of iceberg-4188 failed with the upstream fix applied, so most tasks lost their
+# pass-to-pass tests and 7 were rejected. The filter makes the environment behave like an installed checkout.
+PY_TEST = "env -u PYTHONPATH .venv/bin/python -m pytest -q -p no:cacheprovider -W 'ignore:Falling back to pure Python Avro decoder:UserWarning'"
 # Enough to import the test modules of the chosen tasks (conftest pulls boto3/moto); no editable install: the code
 # under test is imported from the working tree (python -m puts it first on sys.path), so copies test their own code.
 PY_DEPS = ["pyarrow>=18", "pandas", "duckdb", "sqlalchemy>=2.0.18,<3", "boto3", "moto", "fastavro", "requests-mock", "pytest==9.2.0",
@@ -179,6 +183,21 @@ def setup(tasks):
                 "seed_commit": seed_commit, "deny": deny_list(t, fix), "validated": False}
         write_json(meta_file, meta)
         validate(t, meta, tdir)
+
+
+def revalidate(tasks):
+    """Validates tasks already set up again, keeping their seed and hidden tests (after a change to how tests run)."""
+    for t in tasks:
+        tdir = TASKS / t["id"]
+        meta_file = tdir / "meta.json"
+        if not meta_file.exists() or not (tdir / "seed").exists():
+            print(f"{t['id']}: not set up", flush=True)
+            continue
+        meta = json.loads(meta_file.read_text())
+        was = f"was FAIL_TO_PASS {len(meta.get('fail_to_pass', []))}, PASS_TO_PASS {len(meta.get('pass_to_pass', []))}, {'valid' if meta.get('validated') else 'not valid'}"
+        meta.pop("validation", None)
+        validate(t, meta, tdir)
+        print(f"   ({was})", flush=True)
 
 
 def run_tests(lang, wd, test_files, timeout=TEST_TIMEOUT_S):
@@ -558,11 +577,15 @@ def main():
     r.add_argument("--reps", type=int, default=2)
     r.add_argument("--variants", default="plain,main,dev")
     r.add_argument("--tasks", default="")
+    v = sub.add_parser("revalidate")
+    v.add_argument("--tasks", default="")
     p = sub.add_parser("report")
     p.add_argument("--name", required=True)
     args = ap.parse_args()
     if args.cmd == "setup":
         setup(load_tasks(set(filter(None, args.tasks.split(",")))))
+    elif args.cmd == "revalidate":
+        revalidate(load_tasks(set(filter(None, args.tasks.split(",")))))
     elif args.cmd == "run":
         run(args)
     else:
