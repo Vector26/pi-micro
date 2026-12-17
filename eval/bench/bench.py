@@ -297,7 +297,7 @@ def snapshot_code(branch_dir, label):
     return dest, sha
 
 
-def agent(variant, code, prompt, run_dir, ws, meta):
+def agent(variant, code, prompt, run_dir, ws, meta, embed=False):
     env = {**os.environ, "PI_TELEMETRY": "0", "PI_MICRO_LOG_DIR": str(run_dir / "events"), "PI_MICRO_KNOWLEDGE_DIR": str(run_dir / "knowledge"),
            "PI_MICRO_SNAPSHOT_DIR": str(run_dir / "snapshots")}
     agent_dir = run_dir / "agent"
@@ -311,7 +311,7 @@ def agent(variant, code, prompt, run_dir, ws, meta):
         env.pop(k, None)
     if variant in ("dev", "devnoidx"):
         env |= {"PI_MICRO_WEB": "1", "PI_MICRO_SEARCH_URL": SEARCH_URL, "PI_MICRO_WEB_DENY": ",".join(meta["deny"])}
-    if variant == "dev" and EMBED_URL:
+    if variant == "dev" and embed:
         # Vectors are kept by content in one shared cache: a version of the code is embedded once, not once per run.
         env |= {"PI_MICRO_EMBED_URL": EMBED_URL, "PI_MICRO_EMBED_MODEL": EMBED_MODEL, "PI_MICRO_EMBED_CACHE": str(STATE / "embed-cache"),
                 "PI_MICRO_EMBED_QUERY_PREFIX": EMBED_QUERY_PREFIX}
@@ -392,7 +392,7 @@ def events_of(run_dir):
     return counts, sorted(set(urls))
 
 
-def one_run(t, meta, variant, rep, code, run_root):
+def one_run(t, meta, variant, rep, code, run_root, embed=False):
     key = f"{t['id']}__{variant}__r{rep}"
     run_dir = run_root / "raw" / key
     shutil.rmtree(run_dir, ignore_errors=True)  # a run cut off by a crash or reboot starts over
@@ -405,7 +405,7 @@ def one_run(t, meta, variant, rep, code, run_root):
     copy_ws(TASKS / t["id"] / "seed", ws)
     prompt = prompt_for(t, meta)
     (run_dir / "prompt.md").write_text(prompt)
-    cmd, env = agent(variant, code, prompt, run_dir, ws, meta)
+    cmd, env = agent(variant, code, prompt, run_dir, ws, meta, embed)
     t0 = time.time()
     timed_out = False
     with open(run_dir / "agent.out", "w") as out:
@@ -442,7 +442,7 @@ def one_run(t, meta, variant, rep, code, run_root):
         "key": key, "task": t["id"], "lang": t["lang"], "variant": variant, "rep": rep, "code_sha": code.name,
         "resolved": f2p_ok == len(meta["fail_to_pass"]) and p2p_ok == len(meta["pass_to_pass"]),
         "f2p_passed": f2p_ok, "f2p_total": len(meta["fail_to_pass"]), "p2p_passed": p2p_ok, "p2p_total": len(meta["pass_to_pass"]),
-        "seconds": seconds, "timed_out": timed_out, "exit_code": code_,
+        "seconds": seconds, "timed_out": timed_out, "exit_code": code_, "embed": embed and variant == "dev",
         "diff_lines": sum(1 for l in diff.splitlines() if l[:1] in "+-" and l[:3] not in ("+++", "---")),
         "files_changed": len(re.findall(r"^diff --git", diff, re.M)),
         "events": counts, "web_urls": urls, "web_leak": leaked, **metrics(sessions),
@@ -535,15 +535,17 @@ def run(args):
             sys.exit(f"{tid} is not validated: run bench.py setup")
         metas[tid] = meta
     wait_for_gpu_jobs()
+    # Meaning search as the plan says (a batch planned without it resumes without it), and only with a server to ask.
+    embed = bool(plan.get("embed")) and bool(EMBED_URL)
     done = done_keys(run_root)
     # Interleaved: each repetition visits every task with every variant before the next one starts.
     order = [(tid, v, rep) for rep in range(1, plan["reps"] + 1) for tid in plan["tasks"] for v in plan["variants"]]
     todo = [o for o in order if f"{o[0]}__{o[1]}__r{o[2]}" not in done]
     print(f"{len(order) - len(todo)}/{len(order)} runs done; {len(todo)} to go", flush=True)
     for i, (tid, v, rep) in enumerate(todo, 1):
-        wait_for_infra(v)
+        wait_for_infra(v if embed else "")
         print(f"[{time.strftime('%H:%M:%S')}] ({i}/{len(todo)}) {tid} {v} r{rep} ...", flush=True)
-        r = one_run(tasks[tid], metas[tid], v, rep, Path(plan["code"][v]), run_root)
+        r = one_run(tasks[tid], metas[tid], v, rep, Path(plan["code"][v]), run_root, embed)
         append_result(run_root, r)
         print(f"    {'RESOLVED' if r['resolved'] else 'unresolved'} f2p {r['f2p_passed']}/{r['f2p_total']} p2p {r['p2p_passed']}/{r['p2p_total']} "
               f"{r['seconds']:.0f}s{' TIMEOUT' if r['timed_out'] else ''}{' WEB-LEAK' if r['web_leak'] else ''}", flush=True)
