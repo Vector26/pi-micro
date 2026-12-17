@@ -7,7 +7,7 @@ import { activePath, AgendaError, applyOp, MAX_PLAN_ITEMS, emptyState, openItems
 import { agedCount, ageToolResults, appendToTail, applyCut, baseTokens, boundaryAt, buildSummary, contextTokens, cutForBudget, cutValid, makeCut, measureRoom } from "../extensions/lib/compact.ts";
 import { loadConfig } from "../extensions/lib/config.ts";
 import { checkLine, checkTimeout, MAX_CHECK_MS, summarize } from "../extensions/lib/check.ts";
-import { filterTools, hasTestFiles, isTestPath, nativeToolCall, phaseLine, phaseOf, textToolCall, writeTargets } from "../extensions/lib/flow.ts";
+import { asksForChange, filterTools, hasTestFiles, isTestPath, nativeToolCall, phaseLine, phaseOf, textToolCall, writeTargets } from "../extensions/lib/flow.ts";
 import { repairArgs } from "../extensions/lib/args.ts";
 import { withoutHeredocBodies } from "../extensions/lib/danger.ts";
 import { writesFiles } from "../extensions/lib/brief.ts";
@@ -381,4 +381,15 @@ test("gates: a heredoc whose redirect follows the marker writes the file (seen l
 	assert.equal(writesFiles("python3 - <<EOF\nprint(1 > 0)\nEOF"), false, "a > inside the body is data");
 	assert.equal(writesFiles("grep -c x <<< 'a > b'"), false, "a here-string is not a heredoc");
 	assert.deepEqual(withoutHeredocBodies("cat <<A >> f\nbody\nA\nls"), "cat <<A >> f\nls");
+});
+
+test("flow: a change request is told apart from a question; a call written as a tag is a text call (seen live: iceberg-4748 ended in 77 s)", () => {
+	assert.ok(asksForChange("You are working in a checkout of https://github.com/apache/iceberg-python (Apache). Fix the following issue, and add or update tests for it."));
+	assert.ok(asksForChange("Create tool.py that prints the number one"));
+	assert.ok(asksForChange("The tests in test_roman.py fail. Fix roman.py"));
+	assert.ok(asksForChange("can you add a --verbose flag"));
+	assert.equal(asksForChange("Where does the truncate upper bound get computed?"), false);
+	assert.equal(asksForChange("How do I fix this error?"), false);
+	assert.equal(asksForChange("I want a small program to keep my shopping list"), false, "not imperative: left to what the model attempts");
+	assert.equal(textToolCall("I'll start with the `brief`.\n\n<brief>\n**Summary**: Implement ancestor checks\n</brief>"), "brief");
 });

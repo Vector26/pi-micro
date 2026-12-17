@@ -138,7 +138,7 @@ export function reviewList(s: MicroState): string {
 }
 
 const TOOL_NAMES = "brief|agenda|write|edit|read|bash|propose_action";
-const TEXT_CALL = new RegExp(`\\b(${TOOL_NAMES})\\s*\\(\\s*\\w+\\s*=|"name"\\s*:\\s*"(${TOOL_NAMES})"|<tool_call>\\s*\\{?\\s*"?(${TOOL_NAMES})?|"(?:old|new)Text"\\s*:`);
+const TEXT_CALL = new RegExp(`\\b(${TOOL_NAMES})\\s*\\(\\s*\\w+\\s*=|"name"\\s*:\\s*"(${TOOL_NAMES})"|<tool_call>\\s*\\{?\\s*"?(${TOOL_NAMES})?|"(?:old|new)Text"\\s*:|<(${TOOL_NAMES})>`);
 
 /**
  * Gemma 4's own tool-call markup left in the reply or the reasoning (`<|tool_call>call:bash{command:<|"|>ls<|"|>}<tool_call|>`):
@@ -157,7 +157,7 @@ export function nativeToolCall(s: string): { name: string; call: string } | null
 /** A tool call the model wrote as text (it never runs): the tool's name, or null. */
 export function textToolCall(reply: string): string | null {
 	const m = TEXT_CALL.exec(reply);
-	return m ? (m[1] ?? m[2] ?? m[3] ?? (m[0].startsWith('"') ? "edit" : "tool")) : null;
+	return m ? (m[1] ?? m[2] ?? m[3] ?? m[4] ?? (m[0].startsWith('"') ? "edit" : "tool")) : null;
 }
 
 const CODE_EXT = new Set([".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".rb", ".php", ".swift", ".sh", ".lua"]);
@@ -211,4 +211,19 @@ export function hasTestFiles(dir: string, check = "", depth = 4, rel = ""): bool
 	}
 	if (depth <= 0) return false;
 	return entries.some((e) => e.isDirectory() && !e.name.startsWith(".") && !SKIP.has(e.name) && hasTestFiles(dir, check, depth - 1, rel ? `${rel}/${e.name}` : e.name));
+}
+
+const CHANGE_VERBS = "fix|implement|add|change|update|make|remove|delete|refactor|create|write|build|support|handle|rename|replace|correct|resolve|improve|convert|migrate";
+
+/**
+ * Whether a request asks for a change: one of its sentences starts with an imperative change verb ("Fix the following
+ * issue", "Please add a test", "Can you create tool.py"). Seen live (iceberg-4748): the model wrote its brief as text in
+ * UNDERSTAND and the run ended after 77 s as if a question had been answered. A question ("Where is X computed?",
+ * "How do I fix this?") is not a change request.
+ */
+export function asksForChange(request: string): boolean {
+	return request
+		.split(/(?<=[.!?:])\s+|\n+/)
+		.map((s) => s.trim())
+		.some((s) => !s.endsWith("?") && new RegExp(`^(?:please\\s+|(?:can|could|would)\\s+you\\s+)?(?:${CHANGE_VERBS})\\b`, "i").test(s));
 }

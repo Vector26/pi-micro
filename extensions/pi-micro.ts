@@ -121,6 +121,7 @@ import {
 	textToolCall,
 	TOOLS_FOR,
 	writeTargets,
+	asksForChange,
 } from "./lib/flow.ts";
 import { GateTracker } from "./lib/gates.ts";
 
@@ -1773,7 +1774,7 @@ export default function piMicro(pi: ExtensionAPI) {
 				for (const g of lastGaps) openPoints.add(`unfinished: ${g}`);
 				nudge = `[pi-micro FINISH] Not 100% done (the harness read your change since the baseline):\n${lastGaps.map((g) => `- ${g}`).join("\n")}\nFinish each one. If one cannot be done, say so plainly, and why.`;
 			}
-		} else if (now === "understand" && !wantedChange && !(ctx.hasUI && questions > 3)) {
+		} else if (now === "understand" && !wantedChange && !asksForChange(request || state.goal) && !(ctx.hasUI && questions > 3)) {
 			// Nothing was attempted: an answered question is a finished request (print mode prints this reply).
 		} else if (ctx.hasUI) {
 			// A user is there: a question is a legitimate stop, within limits.

@@ -546,3 +546,17 @@ test("a hung check is cut at 5x the slowest finished run (seen live: 120 s per c
 	assert.deepEqual(limits, [120_000, 40_000], "no history yet, then 5x the 8 s run");
 	assert.match(views[1], /no result after 40 s, so something waits forever/);
 });
+
+test("headless (UNDERSTAND): a fix request never ends on a text reply before any change (seen live: iceberg-4748, 77 s)", async (t) => {
+	const { session, faux } = await harness(t);
+	const { views, step } = recorder();
+	faux.setResponses([
+		step(() => say("I have reproduced the issue and will refactor the ancestor check into a helper.")),
+		step(() => say("<brief>\n**Summary**: refactor the check\n</brief>")),
+		step(() => say("Stopping here.")),
+	]);
+	await session.prompt("Fix the following issue: update_column does not raise when an ancestor column is deleted.");
+	await session.agent.waitForIdle();
+	assert.match(views[1], /\[pi-micro\] Not finished\. UNDERSTAND/);
+	assert.match(views[2], /brief call written as text/);
+});
