@@ -7,15 +7,20 @@
  *           for map values" ranks MultilineRecursiveToStringStyle.appendDetail first, deterministically
  *   vectors optional (PI_MICRO_EMBED_URL, an OpenAI-style /v1/embeddings endpoint): chunk embeddings cached by
  *           content hash, fused with BM25 by reciprocal rank
+ *   notes   /index: the model writes what each file and definition does (plain words, by content hash), so a bug
+ *           report's words find code whose names differ; searched with the code and shown next to each hit
+ *   exact   /index: SCIP indexers (lib/scip.ts) resolve every use to its definition: refs and callers become facts
  * Built by parsing on the host (regexes; Python by indentation, brace languages by braces), only files whose size or
- * mtime changed are re-read. Stored outside the project (PI_MICRO_INDEX_DIR), so a cloned repository cannot plant one.
+ * mtime changed are re-read. Kept in PI_MICRO_INDEX_DIR, or after /index in the project's own .pi-micro folder (ignored by
+ * git). Every saved index carries an HMAC with a key kept outside projects: a planted or edited one is not loaded.
  * Fails open: an unreadable file is skipped, a failed embedding call means BM25 only.
  */
-import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { extname, join } from "node:path";
 import { isCodePath, isTestPath } from "./flow.ts";
+import { type ScipData, symbolsNamed } from "./scip.ts";
 
 export interface Sym {
 	name: string;
@@ -41,6 +46,18 @@ export interface CodeIndex {
 	files: Record<string, FileEntry>;
 	/** Chunk embeddings by content hash (only with an embedding endpoint). */
 	vectors?: Record<string, number[]>;
+	/** What each file and definition does, written by the model (/index), by file. */
+	notes?: Record<string, FileNotes>;
+	/** Exact definitions and uses from SCIP indexers (/index). */
+	scip?: ScipData;
+}
+
+export interface FileNotes {
+	/** sha1 of the file text the notes describe: a changed file is described again by the next /index. */
+	hash: string;
+	about: string;
+	/** By definition: `Parent.name` or `name`. */
+	defs: Record<string, string>;
 }
 
 const SKIP = new Set(["node_modules", ".git", "__pycache__", ".venv", "venv", ".m2repo", ".maven", "target", "dist", "build", ".pytest_cache", ".mypy_cache", ".tox"]);
@@ -50,9 +67,43 @@ const KEYWORDS = new Set(
 	"if for while switch return new catch try else elif def class import from with as pass raise yield lambda async await not and or in is none true false null this self super public private protected static final void int long boolean double float char byte short var let const function throw throws extends implements interface enum record package print assert del global nonlocal continue break case default do instanceof synchronized".split(" "),
 );
 
+function indexDir(env: NodeJS.ProcessEnv): string {
+	return env.PI_MICRO_INDEX_DIR || join(homedir(), ".local/state/pi-micro/index");
+}
+
+/** The project's own index folder (/index). */
+export const LOCAL_DIR = ".pi-micro";
+
+/** The project's index file: its own .pi-micro/index.json once /index made one, else one in PI_MICRO_INDEX_DIR. */
 export function indexPath(ws: string, env: NodeJS.ProcessEnv = process.env): string {
-	const dir = env.PI_MICRO_INDEX_DIR || join(homedir(), ".local/state/pi-micro/index");
-	return join(dir, `${createHash("sha256").update(ws).digest("hex").slice(0, 16)}.json`);
+	const local = join(ws, LOCAL_DIR, "index.json");
+	if (existsSync(local)) return local;
+	return join(indexDir(env), `${createHash("sha256").update(ws).digest("hex").slice(0, 16)}.json`);
+}
+
+/** Creates the project's .pi-micro folder, ignored by git (a .gitignore of `*`, as pytest's cache does); its index path. */
+export function makeLocal(ws: string): string {
+	const dir = join(ws, LOCAL_DIR);
+	mkdirSync(dir, { recursive: true });
+	if (!existsSync(join(dir, ".gitignore"))) writeFileSync(join(dir, ".gitignore"), "*\n");
+	return join(dir, "index.json");
+}
+
+/** The signing key, kept outside every project; made on first use. */
+function key(env: NodeJS.ProcessEnv): Buffer {
+	const file = join(indexDir(env), ".key");
+	try {
+		return Buffer.from(readFileSync(file, "utf8").trim(), "hex");
+	} catch {
+		mkdirSync(indexDir(env), { recursive: true });
+		const k = randomBytes(32);
+		writeFileSync(file, k.toString("hex"), { mode: 0o600 });
+		return k;
+	}
+}
+
+function sign(body: string, env: NodeJS.ProcessEnv): string {
+	return createHmac("sha256", key(env)).update(body).digest("hex");
 }
 
 /** Lower-case words of an identifier or text: `appendDetail` -> append, detail; `noNull_elements` -> no, null, elements. */
@@ -178,21 +229,43 @@ export function buildIndex(ws: string, prev?: CodeIndex): { index: CodeIndex; ch
 		}
 	}
 	if (prev && Object.keys(prev.files).some((p) => !files[p])) changed++;
-	return { index: { version: 1, files, ...(prev?.vectors ? { vectors: prev.vectors } : {}) }, changed };
+	const notes = prev?.notes ? Object.fromEntries(Object.entries(prev.notes).filter(([p]) => files[p])) : undefined;
+	return { index: { version: 1, files, ...(prev?.vectors ? { vectors: prev.vectors } : {}), ...(notes ? { notes } : {}), ...(prev?.scip ? { scip: prev.scip } : {}) }, changed };
 }
 
-export function loadIndex(file: string): CodeIndex | undefined {
+/** The saved index, or undefined when missing, unreadable or not signed with this machine's key (planted or edited). */
+export function loadIndex(file: string, env: NodeJS.ProcessEnv = process.env): CodeIndex | undefined {
 	try {
-		const d = JSON.parse(readFileSync(file, "utf8")) as CodeIndex;
+		const raw = readFileSync(file, "utf8");
+		const nl = raw.indexOf("\n");
+		const sig = Buffer.from(raw.slice(0, nl), "hex");
+		const body = raw.slice(nl + 1);
+		const want = Buffer.from(sign(body, env), "hex");
+		if (nl < 0 || sig.length !== want.length || !timingSafeEqual(sig, want)) return undefined;
+		const d = JSON.parse(body) as CodeIndex;
 		return d.version === 1 && d.files ? d : undefined;
 	} catch {
 		return undefined;
 	}
 }
 
-export function saveIndex(file: string, index: CodeIndex): void {
+/** Saves signed: the first line is the HMAC of the rest. Written to a temporary file and renamed (never half-written). */
+export function saveIndex(file: string, index: CodeIndex, env: NodeJS.ProcessEnv = process.env): void {
 	mkdirSync(join(file, ".."), { recursive: true });
-	writeFileSync(file, JSON.stringify(index));
+	const body = JSON.stringify(index);
+	writeFileSync(`${file}.tmp`, `${sign(body, env)}\n${body}`);
+	renameSync(`${file}.tmp`, file);
+}
+
+export function fileHash(text: string): string {
+	return createHash("sha1").update(text).digest("hex").slice(0, 16);
+}
+
+/** The note on a definition (or, failing that, on its file). */
+export function noteOf(index: CodeIndex, file: string, sym: { name: string; parent?: string }): string {
+	const n = index.notes?.[file];
+	if (!n) return "";
+	return n.defs[sym.parent ? `${sym.parent}.${sym.name}` : sym.name] ?? n.defs[sym.name] ?? "";
 }
 
 export interface Chunk {
@@ -206,7 +279,7 @@ export function chunks(index: CodeIndex): Chunk[] {
 	return Object.entries(index.files).flatMap(([file, e]) => e.syms.map((sym) => ({ file, sym, key: `${file}:${sym.line}` })));
 }
 
-function chunkText(ws: string, c: Chunk, cache: Map<string, string[]>): string {
+function chunkText(ws: string, c: Chunk, cache: Map<string, string[]>, notes?: Record<string, FileNotes>): string {
 	let lines = cache.get(c.file);
 	if (!lines) {
 		try {
@@ -217,7 +290,9 @@ function chunkText(ws: string, c: Chunk, cache: Map<string, string[]>): string {
 		cache.set(c.file, lines);
 	}
 	const end = c.sym.kind === "class" ? Math.min(c.sym.end, c.sym.line + 15) : Math.min(c.sym.end, c.sym.line + 200);
-	return `${c.file} ${c.sym.parent ?? ""} ${c.sym.name}\n${lines.slice(c.sym.line - 1, end).join("\n")}`;
+	const n = notes?.[c.file];
+	const note = n ? `\n${n.about}\n${n.defs[c.sym.parent ? `${c.sym.parent}.${c.sym.name}` : c.sym.name] ?? ""}` : "";
+	return `${c.file} ${c.sym.parent ?? ""} ${c.sym.name}${note}\n${lines.slice(c.sym.line - 1, end).join("\n")}`;
 }
 
 export interface Hit {
@@ -238,7 +313,7 @@ function corpus(ws: string, index: CodeIndex) {
 	if (!c) {
 		const all = chunks(index);
 		const cache = new Map<string, string[]>();
-		const texts = all.map((x) => chunkText(ws, x, cache));
+		const texts = all.map((x) => chunkText(ws, x, cache, index.notes));
 		c = { all, texts, docs: texts.map(words) };
 		tokenized.set(index, c);
 	}
@@ -345,6 +420,8 @@ export function defsOf(index: CodeIndex, name: string): Hit[] {
 
 /** file:line of every use of `name` (calls only when `callsOnly`), in files whose index says they use it. */
 export function usesOf(ws: string, index: CodeIndex, name: string, callsOnly = false, scope: "all" | "tests" = "all", max = 40): string[] {
+	const exact = index.scip ? exactUses(ws, index, name, scope, max) : undefined;
+	if (exact) return exact;
 	const bare = name.split(".").pop() ?? name;
 	const re = new RegExp(`(?<![\\w$])${bare.replace(/\$/g, "\\$")}${callsOnly ? "\\s*\\(" : "(?![\\w$])"}`);
 	const def = new RegExp(`^\\s*(?:(?:async\\s+)?def|class)\\s+${bare}\\b`);
@@ -371,8 +448,10 @@ export function enclosing(index: CodeIndex, file: string, line: number): string 
 	return s ? (s.parent ? `${s.parent}.${s.name}` : s.name) : undefined;
 }
 
-export function hitLine(h: Hit): string {
-	return `${h.file}:${h.line}-${h.end} ${h.kind} ${h.name}`;
+export function hitLine(h: Hit, index?: CodeIndex): string {
+	const name = h.name.split(".");
+	const note = index ? noteOf(index, h.file, { name: name.pop() ?? h.name, ...(name.length ? { parent: name.pop() } : {}) }) : "";
+	return `${h.file}:${h.line}-${h.end} ${h.kind} ${h.name}${note ? ` (${note.slice(0, 120)})` : ""}`;
 }
 
 /** The request's most related code and tests, for the UNDERSTAND/PLAN pin (tests listed apart: they would crowd out the code). */
@@ -381,7 +460,158 @@ export function localize(ws: string, index: CodeIndex, request: string, k = 5): 
 	const tests = searchIndex(ws, index, request, 3, undefined, "tests");
 	if (!code.length && !tests.length) return "";
 	return (
-		`[pi-micro index] Code most related to the request (the harness's code index; read before deciding): ${code.map(hitLine).join(" | ") || "none"}` +
-		(tests.length ? `\nRelated tests: ${tests.map(hitLine).join(" | ")}` : "")
+		`[pi-micro index] Code most related to the request (the harness's code index${index.notes ? "; notes in brackets are AI-written, check them in the code" : ""}; read before deciding): ${code.map((h) => hitLine(h, index)).join(" | ") || "none"}` +
+		(tests.length ? `\nRelated tests: ${tests.map((h) => hitLine(h)).join(" | ")}` : "")
 	);
 }
+
+/** Uses of `name` that SCIP resolved to its definition (undefined: SCIP does not know the name). */
+function exactUses(ws: string, index: CodeIndex, name: string, scope: "all" | "tests", max: number): string[] | undefined {
+	const data = index.scip;
+	if (!data) return undefined;
+	const syms = symbolsNamed(data, name);
+	if (!syms.length) return undefined;
+	const at = [...new Set(syms.flatMap((s) => data.uses[s] ?? []))].filter((u) => scope === "all" || isTestPath(u.slice(0, u.lastIndexOf(":"))));
+	const cache = new Map<string, string[]>();
+	return at.slice(0, max).map((u) => {
+		const i = u.lastIndexOf(":");
+		const file = u.slice(0, i);
+		let lines = cache.get(file);
+		if (!lines) {
+			try {
+				lines = readFileSync(join(ws, file), "utf8").split("\n");
+			} catch {
+				lines = [];
+			}
+			cache.set(file, lines);
+		}
+		return `${u}: ${(lines[Number(u.slice(i + 1)) - 1] ?? "").trim().slice(0, 120)}`;
+	});
+}
+
+const graphs = new WeakMap<CodeIndex, Map<string, Set<string>>>();
+
+/**
+ * File-level graph, file -> the project files it uses: from SCIP when /index ran it (exact), else from the imports it
+ * names and the calls whose name is defined in at most two files (common names such as get would link everything).
+ */
+export function fileGraph(index: CodeIndex): Map<string, Set<string>> {
+	let g = graphs.get(index);
+	if (g) return g;
+	g = new Map(Object.keys(index.files).map((f) => [f, new Set<string>()]));
+	const add = (from: string, to: string) => {
+		if (from !== to && g?.has(from) && g.has(to)) g.get(from)?.add(to);
+	};
+	if (index.scip) {
+		for (const [sym, uses] of Object.entries(index.scip.uses)) {
+			const def = index.scip.defs[sym];
+			if (!def) continue;
+			const to = def.slice(0, def.lastIndexOf(":"));
+			for (const u of uses) add(u.slice(0, u.lastIndexOf(":")), to);
+		}
+	} else {
+		const definedIn = new Map<string, string[]>();
+		for (const [f, e] of Object.entries(index.files)) for (const s of e.syms) if (!s.parent) definedIn.set(s.name, [...(definedIn.get(s.name) ?? []), f]);
+		const files = Object.keys(index.files);
+		for (const [f, e] of Object.entries(index.files)) {
+			for (const imp of e.imports) {
+				const base = f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : "";
+				const rel = imp.startsWith(".") ? `${base}/${imp.replace(/^\.+/, "").replaceAll(".", "/")}`.replace(/^\//, "") : imp.replaceAll(".", "/");
+				for (const cand of files) if (cand === `${rel}.py` || cand.endsWith(`/${rel}.py`) || cand.endsWith(`${rel}/__init__.py`) || cand.endsWith(`${rel}.java`) || cand.endsWith(`/${rel.split("/").slice(0, -1).join("/")}.java`)) add(f, cand);
+			}
+			for (const c of e.calls) {
+				const where = definedIn.get(c);
+				if (where && where.length <= 2) for (const w of where) add(f, w);
+			}
+		}
+	}
+	graphs.set(index, g);
+	return g;
+}
+
+/** The files `target` (a file, or a symbol's defining file) uses and the files that use it, with their notes. */
+export function related(index: CodeIndex, target: string, max = 8): string[] {
+	const files = index.files[target] ? [target] : [...new Set(defsOf(index, target).map((h) => h.file))];
+	if (!files.length) return [];
+	const g = fileGraph(index);
+	const about = (f: string) => (index.notes?.[f]?.about ? ` (${index.notes[f].about.slice(0, 100)})` : "");
+	return files.flatMap((f) => {
+		const uses = [...(g.get(f) ?? [])].slice(0, max);
+		const usedBy = [...g.entries()].filter(([, to]) => to.has(f)).map(([from]) => from).slice(0, max);
+		return [`${f}${about(f)}`, `  uses: ${uses.map((u) => `${u}${about(u)}`).join("; ") || "no other project file"}`, `  used by: ${usedBy.map((u) => `${u}${about(u)}`).join("; ") || "no other project file"}`];
+	});
+}
+
+/** Source files without notes for their current text, the most used by other source files first (a stop keeps the most useful). */
+export function notesTodo(ws: string, index: CodeIndex): { file: string; text: string; hash: string }[] {
+	const g = fileGraph(index);
+	const usedBy = new Map<string, number>();
+	for (const [from, to] of g) if (!isTestPath(from)) for (const f of to) usedBy.set(f, (usedBy.get(f) ?? 0) + 1);
+	const out: { file: string; text: string; hash: string }[] = [];
+	for (const file of Object.keys(index.files)) {
+		if (isTestPath(file)) continue;
+		let text: string;
+		try {
+			text = readFileSync(join(ws, file), "utf8");
+		} catch {
+			continue;
+		}
+		const hash = fileHash(text);
+		if (index.notes?.[file]?.hash !== hash) out.push({ file, text, hash });
+	}
+	return out.sort((a, b) => (usedBy.get(b.file) ?? 0) - (usedBy.get(a.file) ?? 0) || a.file.localeCompare(b.file));
+}
+
+const PART_CHARS = 12_000;
+const PART_DEFS = 40;
+const MAX_PARTS = 8;
+
+/** The prompts that describe one file: parts of at most 12k characters and 40 definitions, at most 8 parts. */
+export function noteParts(file: string, text: string, syms: Sym[]): { prompt: string; names: string[] }[] {
+	const lines = text.split("\n");
+	const parts: { start: number; end: number }[] = [];
+	let start = 1;
+	while (start <= lines.length && parts.length < MAX_PARTS) {
+		let end = start;
+		let chars = 0;
+		let defs = 0;
+		while (end <= lines.length && chars + lines[end - 1].length < PART_CHARS && defs < PART_DEFS) {
+			chars += lines[end - 1].length + 1;
+			if (syms.some((s) => s.line === end)) defs++;
+			end++;
+		}
+		if (end === start) end++; // one line longer than a part
+		parts.push({ start, end: end - 1 });
+		start = end;
+	}
+	return parts.map((p, i) => {
+		const names = syms.filter((s) => s.line >= p.start && s.line <= p.end).map((s) => (s.parent ? `${s.parent}.${s.name}` : s.name));
+		const prompt =
+			`This is ${parts.length > 1 ? `part ${i + 1} of ${parts.length} of ` : ""}the file ${file} in a code project. Describe it for a search index, so that someone looking for this code by what it does finds it.\n\n` +
+			`\`\`\`\n${lines.slice(p.start - 1, p.end).join("\n")}\n\`\`\`\n\n` +
+			"Answer in exactly this form, in plain English, and nothing else:\n" +
+			"FILE: <what the whole file is for, one sentence>\n" +
+			(names.length
+				? `<name>: <what it does: its job, what it checks, the errors it raises; at most 25 words>\nOne line for each of: ${names.join(", ")}`
+				: "");
+		return { prompt, names };
+	});
+}
+
+/** The notes in a reply: the FILE line and one line per listed definition (other lines are ignored). */
+export function parseNotes(reply: string, names: string[]): { about: string; defs: Record<string, string> } {
+	let about = "";
+	const defs: Record<string, string> = {};
+	for (const line of reply.split("\n")) {
+		const m = /^\s*(?:[-*]\s*)?\**`?([\w$.]+)`?\**\s*[:\u2014-]\s*(.{3,})$/.exec(line);
+		if (!m) continue;
+		const said = m[2].replaceAll("`", "").trim().slice(0, 240);
+		if (m[1].toUpperCase() === "FILE") about ||= said;
+		else {
+			const hit = names.find((n) => n === m[1]) ?? names.find((n) => n.split(".").pop() === m[1].split(".").pop());
+			if (hit && !defs[hit]) defs[hit] = said;
+		}
+	}
+	return { about, defs };
+}
+

@@ -86,6 +86,11 @@ import {
 	indexPath,
 	loadIndex,
 	localize,
+	makeLocal,
+	noteParts,
+	notesTodo,
+	parseNotes,
+	related,
 	saveIndex,
 	searchIndex,
 	usesOf,
@@ -95,6 +100,7 @@ import { mutantBlock, survivors } from "./lib/mutate.ts";
 import { BRIEF_PLAIN, CASE_HINT, casesOf, EXAMPLE_QUESTION, exampleOf, JARGON_MAX, jargonShare, plainBrief, plainCases, plainMessage, USAGE_HEAD, usageOf, type SideLLM, type SideUI, sideChat, translateCorrection } from "./lib/plain.ts";
 import { envProblem, frames, whereBlock } from "./lib/trace.ts";
 import { runInSandbox, workspaceFile } from "./lib/sandbox.ts";
+import { runScip } from "./lib/scip.ts";
 import { scoutProblem, scoutPrompt, searchHits } from "./lib/scout.ts";
 import { parserFor, syntaxError } from "./lib/syntax.ts";
 import { fetchText, type Page, researchPrompt, researchProblem, search } from "./lib/web.ts";
@@ -125,6 +131,8 @@ const LOOP_PROBE = 240;
 const THINK_TOKENS = 4096;
 /** Thinking cap for the plain-language side chat's calls: rewording needs little. */
 const SIDE_THINK = 512;
+/** Thinking cap for /index's notes: describing code needs little. */
+const INDEX_THINK = 256;
 
 /** The done phase with a user who does not program (seen live: three follow-up replies about an "automatic checker"). */
 export const PLAIN_READER =
@@ -951,7 +959,8 @@ export default function piMicro(pi: ExtensionAPI) {
 			let hits = await searchHits(sandboxExec, ctx.cwd, terms);
 			const n = hits ? hits.split("\n").length : 0;
 			if (on("index")) {
-				const ranked = searchIndex(ctx.cwd, await currentIndex(ctx.cwd, signal), `${question} ${terms.join(" ")}`, 6).map(hitLine);
+				const idx = await currentIndex(ctx.cwd, signal);
+				const ranked = searchIndex(ctx.cwd, idx, `${question} ${terms.join(" ")}`, 6).map((h) => hitLine(h, idx));
 				if (ranked.length) hits = `${hits}${hits ? "\n" : ""}CODE INDEX (most related definitions, file:start-end):\n${ranked.join("\n")}`;
 			}
 			if (!hits) return { content: [{ type: "text", text: `No hits for ${terms.join(", ")}. Search for other names (read a likely file, or ls).` }], details: { hits: 0 } };
@@ -1005,10 +1014,11 @@ export default function piMicro(pi: ExtensionAPI) {
 		label: "Lookup",
 		description:
 			"The project's code index, kept current by the harness (no guessing): op=search query=<words> lists the functions and classes most related; " +
-			"op=def name=<symbol> where it is defined; op=refs every use; op=callers who calls it (and from which function); op=tests the test lines that use it.",
-		promptSnippet: "lookup: code index (search / def / refs / callers / tests)",
+			"op=def name=<symbol> where it is defined; op=refs every use; op=callers who calls it (and from which function); op=tests the test lines that use it; " +
+			"op=related name=<file or symbol> the project files it uses and the files that use it.",
+		promptSnippet: "lookup: code index (search / def / refs / callers / tests / related)",
 		parameters: Type.Object({
-			op: StringEnum(["search", "def", "refs", "callers", "tests"] as const),
+			op: StringEnum(["search", "def", "refs", "callers", "tests", "related"] as const),
 			query: Type.Optional(Type.String({ description: "op=search: what you are looking for, in words or identifiers" })),
 			name: Type.Optional(Type.String({ description: "op=def/refs/callers/tests: a symbol name, e.g. appendDetail or Schema.select" })),
 		}),
@@ -1019,7 +1029,11 @@ export default function piMicro(pi: ExtensionAPI) {
 			if (params.op === "search") {
 				const q = String(params.query ?? name).trim();
 				if (!q) throw new Error("[pi-micro] lookup op=search needs query=<words>");
-				lines = searchIndex(ctx.cwd, index, q, 10, await queryVector(q, signal)).map(hitLine);
+				lines = searchIndex(ctx.cwd, index, q, 10, await queryVector(q, signal)).map((h) => hitLine(h, index));
+			} else if (params.op === "related") {
+				const target = name.replace(/^\.\//, "");
+				if (!/^[\w$.\/-]+$/.test(target)) throw new Error("[pi-micro] lookup op=related needs name=<file path or symbol>");
+				lines = related(index, target);
 			} else {
 				if (!/^[\w$.]+$/.test(name)) throw new Error(`[pi-micro] lookup op=${params.op} needs name=<symbol> (letters, digits, _ and .)`);
 				if (params.op === "def") lines = defsOf(index, name).map(hitLine);
@@ -1040,14 +1054,14 @@ export default function piMicro(pi: ExtensionAPI) {
 	});
 
 	/** A fresh-context answer from one prompt (scout, research): the main context only sees what comes back. */
-	async function freshAnswer(ctx: ExtensionContext, prompt: string, signal: AbortSignal | undefined, thinkTokens = 0): Promise<string> {
+	async function freshAnswer(ctx: ExtensionContext, prompt: string, signal: AbortSignal | undefined, thinkTokens = 0, maxTokens = 1500): Promise<string> {
 		if (!ctx.model) return "";
 		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
 		if (!auth.ok) return "";
 		const res = await complete(
 			ctx.model,
 			{ messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] },
-			{ apiKey: auth.apiKey, headers: auth.headers, maxTokens: 1500, signal, ...(thinkTokens ? { onPayload: (p: unknown) => withThinkingCap(ctx.model, p, thinkTokens) } : {}) },
+			{ apiKey: auth.apiKey, headers: auth.headers, maxTokens, signal, ...(thinkTokens ? { onPayload: (p: unknown) => withThinkingCap(ctx.model, p, thinkTokens) } : {}) },
 		);
 		return textOf(res.content).trim();
 	}
@@ -1170,6 +1184,119 @@ export default function piMicro(pi: ExtensionAPI) {
 		handler: async (_args, ctx) => {
 			const text = knowledgePrompt(knowledge);
 			ctx.ui.notify(text ? `${text}\n(${knowledgeFile})` : `Nothing learned yet for this project (${knowledgeFile}).`, "info");
+		},
+	});
+
+	/** /index: one run at a time per session; its progress for /index status. */
+	let indexing: { abort: AbortController; done: number; total: number; step: string } | undefined;
+
+	/**
+	 * The deep index: SCIP's exact uses where an indexer is installed, then the model's notes on every source file not
+	 * yet described in its current text (most used files first, saved every 30 s, so a stop loses little).
+	 */
+	async function deepIndex(ctx: ExtensionContext, run: NonNullable<typeof indexing>): Promise<string> {
+		const signal = run.abort.signal;
+		indexFile = makeLocal(ctx.cwd);
+		let idx = await currentIndex(ctx.cwd, signal);
+		run.step = "exact call map";
+		const scip = await runScip(ctx.cwd, Object.keys(idx.files), join(ctx.cwd, ".pi-micro"), signal);
+		idx = await currentIndex(ctx.cwd, signal);
+		codeIndex = { ...idx, ...(scip.data ? { scip: scip.data } : {}) };
+		saveIndex(indexFile, codeIndex);
+		log("index_scip", { runs: scip.runs });
+		const todo = notesTodo(ctx.cwd, codeIndex);
+		run.total = todo.length;
+		run.step = "notes";
+		let failed = 0;
+		let saved = Date.now();
+		let stopped = "";
+		for (const item of todo) {
+			if (signal.aborted) break;
+			const parts = noteParts(item.file, item.text, codeIndex.files[item.file]?.syms ?? []);
+			const notes = { hash: item.hash, about: "", defs: {} as Record<string, string> };
+			for (const part of parts) {
+				let reply = "";
+				for (let attempt = 0; attempt < 2 && !reply && !signal.aborted; attempt++) {
+					try {
+						reply = await freshAnswer(ctx, part.prompt, signal, INDEX_THINK, 2500);
+					} catch (e) {
+						log("index_note_failed", { file: item.file, error: String(e).slice(0, 160) });
+					}
+				}
+				const got = parseNotes(reply, part.names);
+				notes.about ||= got.about;
+				Object.assign(notes.defs, got.defs);
+			}
+			if (signal.aborted) break;
+			if (!notes.about && !Object.keys(notes.defs).length && item.text.trim()) {
+				if (++failed >= 3) {
+					stopped = "the AI did not answer for 3 files in a row";
+					break;
+				}
+				continue;
+			}
+			failed = 0;
+			const now = await currentIndex(ctx.cwd, signal);
+			codeIndex = { ...now, notes: { ...(now.notes ?? {}), [item.file]: notes } };
+			run.done++;
+			if (ctx.hasUI) ctx.ui.setStatus("pi-micro-index", `indexing ${run.done}/${run.total}`);
+			if (Date.now() - saved > 30_000) {
+				saveIndex(indexFile, codeIndex);
+				saved = Date.now();
+			}
+		}
+		if (codeIndex) {
+			const embedded = cfg.embedUrl ? await embedChunks(ctx.cwd, codeIndex, cfg.embedUrl, cfg.embedModel) : false;
+			saveIndex(indexFile, codeIndex);
+			log("index_notes", { described: run.done, todo: run.total, embedded, stopped: stopped || (signal.aborted ? "user" : "") });
+		}
+		const exact = scip.runs.filter((r) => r.ok).map((r) => r.lang);
+		const missing = scip.runs.filter((r) => !r.ok).map((r) => `${r.lang} (${r.note})`);
+		const map = exact.length
+			? `Exact call map for ${exact.join(", ")}.`
+			: "Call map from the built-in reader (no exact indexer for this project's languages is installed).";
+		const gaps = missing.length ? ` Not exact: ${missing.join(", ")}.` : "";
+		if (stopped) return `Indexing stopped: ${stopped}. Notes for ${run.done} of ${run.total} files are saved; type /index to try again. ${map}${gaps}`;
+		if (signal.aborted) return `Indexing paused after ${run.done} of ${run.total} files. Type /index to continue where it stopped; nothing done is lost.`;
+		return `Project index ready: ${run.total ? `notes written for ${run.done} files` : "every file already had notes"}, saved in the .pi-micro folder inside this project. ${map}${gaps}`;
+	}
+
+	pi.registerCommand("index", {
+		description: "Index this project deeply (exact call map + the AI's notes on every file), saved inside it; /index status, /index stop",
+		handler: async (args, ctx) => {
+			const sub = args.trim();
+			if (sub === "status") {
+				ctx.ui.notify(indexing ? `Indexing: ${indexing.step}, ${indexing.done} of ${indexing.total || "?"} files described.` : "No indexing running. Type /index to start.", "info");
+				return;
+			}
+			if (sub === "stop") {
+				indexing?.abort.abort();
+				ctx.ui.notify(indexing ? "Stopping after the current file; what is done is saved." : "No indexing running.", "info");
+				return;
+			}
+			if (!on("index")) return ctx.ui.notify("The project index is switched off (PI_MICRO_OFF=index).", "warning");
+			if (!ctx.model) return ctx.ui.notify("No AI model is selected, so nothing can describe the code. Pick a model first.", "warning");
+			if (indexing) return ctx.ui.notify(`Already indexing: ${indexing.done} of ${indexing.total || "?"} files described.`, "info");
+			const run = { abort: new AbortController(), done: 0, total: 0, step: "reading files" };
+			indexing = run;
+			const job = deepIndex(ctx, run)
+				.catch((e) => `Indexing failed: ${String(e).slice(0, 200)}`)
+				.then((msg) => {
+					indexing = undefined;
+					if (ctx.hasUI) ctx.ui.setStatus("pi-micro-index", undefined);
+					ctx.ui.notify(msg, "info");
+					return msg;
+				});
+			if (!ctx.hasUI) {
+				// Headless (pi -p "/index"): the process would exit with the work half done.
+				await job;
+				return;
+			}
+			ctx.ui.notify(
+				"Indexing this project in the background: an exact map of who uses what, then a short note from the AI on what each part of every code file does, so searches land in the right place. " +
+					"It can take a while on a big project. /index status shows progress; /index stop pauses it (nothing done is lost).",
+				"info",
+			);
 		},
 	});
 

@@ -59,8 +59,8 @@ pi-micro-best -n 3 "add a --json flag to report.py"          # 3 candidates, cro
 pi-micro-sandbox python3 -m pytest -q                         # run the model's code yourself, sandboxed
 ```
 
-In the TUI, `/goal` shows the goal it is holding, `/agenda` its plan, `/checkpoints` its git checkpoints and
-`/knowledge` what it remembers about this project. pi-micro keeps its own settings,
+In the TUI, `/goal` shows the goal it is holding, `/agenda` its plan, `/checkpoints` its git checkpoints,
+`/knowledge` what it remembers about this project, and `/index` indexes the project deeply (see the index layer). pi-micro keeps its own settings,
 models and sessions in its `agent/` folder, so your normal `~/.pi` setup is never touched.
 
 ### 🧠 Pick a model
@@ -192,7 +192,7 @@ abbreviations count) and rewritten until at most **5%** of its words are technic
 | 🗣️ **plain summary** | A final reply above 5% gets a plain-words version, with the commands to type copied as written. A rewrite that changes a number or its kind (a 20% tip told as "$20") or opens by repeating the request is redone. | The model's own report is written for an engineer. |
 | 🏁 **finish audit** | At REVIEW the harness reads the whole change since the baseline: empty function bodies, TODO/FIXME, `NotImplemented`, debug leftovers, silenced errors, skipped tests, removed assertions, deleted test files, steps given up. "I can't" and hedged answers are sent back once, or put to the user. | "Done" from a weak model often means "done except the hard part". |
 | 🔍 **claims** | Names a change introduces are imported in the sandbox (`json.dumpz` → "did you mean dump or dumps?"); citations in the final answer (`file:line`, test names, URLs) are checked to exist. A test written first may name project code that does not exist yet. | Hallucinated APIs and invented proof. |
-| 🗺️ **index** | A per-project code index (symbols, definitions, callers, tests; BM25, plus vectors when `PI_MICRO_EMBED_URL` is set) behind a `lookup` tool (search, def, refs, callers, tests); a bug report gets the likely files pinned at UNDERSTAND. | A small model lost in a large repository reads the wrong files. |
+| 🗺️ **index** | A per-project code index (symbols, definitions, callers, tests; BM25, plus vectors when `PI_MICRO_EMBED_URL` is set) behind a `lookup` tool (search, def, refs, callers, tests, related files); a bug report gets the likely files pinned at UNDERSTAND. `/index` goes deeper and may take long: SCIP indexers (`scip-python`, `scip-typescript`, `scip-java`, `scip-go`, from PATH or `PI_MICRO_TOOLS_DIR`) give exact uses and callers, then the model writes a note on what each file and definition does, searched with the code and shown next to hits. Saved in the project's `.pi-micro/` folder (git-ignored), signed with a key outside the project, so a cloned repository cannot plant one. `/index status`, `/index stop`; headless: `pi-micro -p /index`. | A small model lost in a large repository reads the wrong files; a bug report's words are not the code's names. |
 | 🌐 **research** | `research` searches the web through `PI_MICRO_SEARCH_URL`, reads the top pages and answers with sources; https only, private addresses refused. A UI user allows it once per session; headless runs need `PI_MICRO_WEB=1`. | Current docs beat a small model's memory. |
 | 📍 **trace** | A failing check is read for its stack frames (Python, pytest, Java, JS, Go, Rust), innermost first, with the source line; a missing package, an unknown command or no network is named as the environment, not the code. | The model fixes where it fails instead of where it guesses. |
 
@@ -424,7 +424,8 @@ turns, tokens and every harness event. `--notify` POSTs a one-line summary to `1
 | `PI_MICRO_LOG_DIR` | `logs/` | JSONL event log |
 | `PI_MICRO_SNAPSHOT_DIR` / `_SNAPSHOT_MAX_MB` | `~/.local/state/pi-micro/snapshots` / `300` | Workspace archives |
 | `PI_MICRO_EMBED_URL`, `PI_MICRO_EMBED_MODEL` | — , `embed` | OpenAI-compatible embeddings endpoint for the code index (none = keyword search only) |
-| `PI_MICRO_INDEX_DIR` | `~/.local/state/pi-micro/index` | Code indexes, one per project |
+| `PI_MICRO_INDEX_DIR` | `~/.local/state/pi-micro/index` | Code indexes of projects without `/index`, and the signing key |
+| `PI_MICRO_TOOLS_DIR` | `~/.local/state/pi-micro/tools` | Where `/index` also looks for SCIP indexers (`node_modules/.bin`) |
 | `PI_MICRO_SEARCH_URL` | — | Web search endpoint for `research` |
 | `PI_MICRO_WEB` / `PI_MICRO_WEB_DENY` | — | `1` lets headless runs research; hosts never fetched |
 | `PI_MICRO_NODE` | — | Node ≥ 22.18 for `pi-micro-sandbox` and the tests |

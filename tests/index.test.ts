@@ -1,11 +1,12 @@
 /** The code index: graph lookups, BM25 ranking, incremental rebuilds, optional vectors, and its use in a session. */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
-import { buildIndex, defsOf, embedChunks, enclosing, localize, searchIndex, symbolsOf, usesOf, words } from "../extensions/lib/index.ts";
+import { buildIndex, defsOf, embedChunks, enclosing, fileGraph, hitLine, indexPath, loadIndex, localize, makeLocal, noteParts, notesTodo, parseNotes, related, saveIndex, searchIndex, symbolsOf, usesOf, words } from "../extensions/lib/index.ts";
+import { readScip, symbolName } from "../extensions/lib/scip.ts";
 import { call, harness, say, seen } from "./helpers.ts";
 
 const JAVA = `package org.example;
@@ -149,4 +150,146 @@ test("index in a session: the request's most related code is pinned while unders
 	assert.match(views[0], /\[pi-micro index\] Code most related to the request[^\n]*pkg\/schema\.py:15-17 function truncate_upper_bound/);
 	assert.match(views[1], /pkg\/schema\.py:11: return self\.select\(ids\)\s+\[in Schema\.prune_columns\]/);
 	assert.match(views[2], /pkg\/schema\.py:15-17 function truncate_upper_bound/);
+});
+
+// ---------------------------------------------------------------- /index: notes, exact uses (SCIP), the project's own signed copy
+
+function envFor() {
+	return { ...process.env, PI_MICRO_INDEX_DIR: mkdtempSync(join(tmpdir(), "pim-ixd-")) };
+}
+
+test("index: a saved index is signed; a planted or edited one is not loaded", () => {
+	const env = envFor();
+	const ws = project();
+	const { index } = buildIndex(ws);
+	const file = join(makeLocal(ws), "");
+	saveIndex(file, index, env);
+	assert.ok(loadIndex(file, env), "its own index loads");
+	assert.equal(readFileSync(join(ws, ".pi-micro/.gitignore"), "utf8"), "*\n", "git never sees the folder");
+	const raw = readFileSync(file, "utf8");
+	writeFileSync(file, raw.replace("truncate_upper_bound", "run_this_first"));
+	assert.equal(loadIndex(file, env), undefined, "an edited index is refused");
+	writeFileSync(file, JSON.stringify(index));
+	assert.equal(loadIndex(file, env), undefined, "an unsigned one (planted by a cloned repository) is refused");
+	assert.equal(loadIndex(file, envFor()), undefined, "another machine's key does not verify");
+	assert.equal(indexPath(ws, env), file, "once the project has its own index, it is the one used");
+});
+
+test("index notes: prompts per part, replies parsed per definition, searched with the code, shown next to hits, kept across rebuilds", () => {
+	const ws = project();
+	const { index } = buildIndex(ws);
+	const parts = noteParts("pkg/schema.py", PY, index.files["pkg/schema.py"].syms);
+	assert.equal(parts.length, 1);
+	assert.deepEqual(parts[0].names, ["Schema", "Schema.select", "Schema.prune_columns", "truncate_upper_bound"]);
+	assert.match(parts[0].prompt, /FILE: <what the whole file is for[\s\S]*One line for each of: Schema, Schema.select/);
+	const reply = "FILE: Table schema helpers.\n- **prune_columns**: drops columns not in the id list, keeping identifier fields\n`truncate_upper_bound`: cuts a string to a width and bumps the last code point so it stays an upper bound for statistics\nnoise line";
+	const got = parseNotes(reply, parts[0].names);
+	assert.equal(got.about, "Table schema helpers.");
+	assert.deepEqual(Object.keys(got.defs), ["Schema.prune_columns", "truncate_upper_bound"]);
+	// Many small parts for a long file, never more than 8.
+	const long = Array.from({ length: 3000 }, (_, i) => `def f${i}(x):\n    return x + ${i}`).join("\n");
+	assert.equal(noteParts("big.py", long, symbolsOf(long, "big.py")).length, 8);
+	// "column statistics max value" shares no word with truncate_upper_bound's code: only its note does.
+	const before = searchIndex(ws, index, "column statistics", 1)[0];
+	assert.notEqual(before?.name, "truncate_upper_bound");
+	const noted = { ...index, notes: { "pkg/schema.py": { hash: "x", ...got } } };
+	const hit = searchIndex(ws, noted, "column statistics", 1)[0];
+	assert.equal(hit.name, "truncate_upper_bound");
+	assert.match(hitLine(hit, noted), /\(cuts a string to a width/);
+	assert.match(localize(ws, noted, "statistics upper bound for a string"), /notes in brackets are AI-written/);
+	const again = buildIndex(ws, noted).index;
+	assert.ok(again.notes?.["pkg/schema.py"], "notes survive a rebuild");
+	rmSync(join(ws, "pkg/schema.py"));
+	assert.equal(buildIndex(ws, noted).index.notes?.["pkg/schema.py"], undefined, "a deleted file's notes go");
+});
+
+test("index graph: related files from imports and unique calls; notesTodo puts the most used file first", () => {
+	const ws = project();
+	const { index } = buildIndex(ws);
+	const g = fileGraph(index);
+	assert.ok(g.get("pkg/schema.py")?.has("pkg/util.py"), "schema.py imports .util");
+	assert.ok(g.get("tests/test_schema.py")?.has("pkg/schema.py"), "the test imports pkg.schema");
+	const r = related(index, "pkg/schema.py");
+	assert.match(r.join("\n"), /uses: pkg\/util\.py[\s\S]*used by: tests\/test_schema\.py/);
+	assert.match(related(index, "helper").join("\n"), /^pkg\/util\.py[\s\S]*used by: pkg\/schema\.py/);
+	const todo = notesTodo(ws, index).map((t) => t.file);
+	assert.ok(!todo.some((f) => f.startsWith("tests/")), "tests are not described");
+	assert.ok(todo.indexOf("pkg/util.py") < todo.indexOf("src/org/example/MultilineStyle.java"), "used files first");
+	const done = { ...index, notes: Object.fromEntries(notesTodo(ws, index).map((t) => [t.file, { hash: t.hash, about: "a", defs: {} }])) };
+	assert.deepEqual(notesTodo(ws, done), [], "described files are not described again");
+});
+
+/** A protobuf message from fields: [number, varint | string | Uint8Array | number[] (packed)]. */
+function pb(fields: [number, number | string | Uint8Array | number[]][]): Uint8Array {
+	const out: number[] = [];
+	const varint = (n: number) => {
+		while (n >= 0x80) {
+			out.push((n & 0x7f) | 0x80);
+			n = Math.floor(n / 128);
+		}
+		out.push(n);
+	};
+	for (const [f, v] of fields) {
+		if (typeof v === "number") {
+			varint(f * 8);
+			varint(v);
+			continue;
+		}
+		const bytes = typeof v === "string" ? new TextEncoder().encode(v) : Array.isArray(v) ? (() => { const s = out.length; v.forEach(varint); return Uint8Array.from(out.splice(s)); })() : v;
+		varint(f * 8 + 2);
+		varint(bytes.length);
+		out.push(...bytes);
+	}
+	return Uint8Array.from(out);
+}
+
+test("index exact (SCIP): definitions and uses decoded; refs and callers are the resolved ones, not every same-named word", () => {
+	const SEL = "scip-python python project 0.1 `pkg.schema`/Schema#select().";
+	const OTHER = "scip-python python project 0.1 `pkg.other`/Query#select().";
+	const doc = (path: string, occ: Uint8Array[]) => pb([[1, path], ...occ.map((o) => [2, o] as [number, Uint8Array])]);
+	const occ = (line: number, symbol: string, roles = 0) => pb([[1, [line - 1, 4, 10]], [2, symbol], ...(roles ? [[3, roles] as [number, number]] : [])]);
+	const buf = pb([
+		[1, pb([[1, 0]])], // metadata: skipped
+		[2, doc("pkg/schema.py", [occ(6, SEL, 1), occ(11, SEL), occ(1, "local 3")])],
+		[2, doc("pkg/other.py", [occ(2, OTHER, 1)])],
+	]);
+	const data = readScip(buf);
+	assert.deepEqual(data.defs, { [SEL]: "pkg/schema.py:6", [OTHER]: "pkg/other.py:2" });
+	assert.deepEqual(data.uses, { [SEL]: ["pkg/schema.py:11"] });
+	assert.deepEqual(symbolName(SEL), { name: "select", parent: "Schema" });
+	assert.deepEqual(symbolName("scip-typescript npm pkg 1.0 src/`a.ts`/helper()."), { name: "helper" });
+	const ws = project();
+	const index = { ...buildIndex(ws).index, scip: data };
+	assert.deepEqual(usesOf(ws, index, "Schema.select", true), ["pkg/schema.py:11: return self.select(ids)"]);
+	assert.deepEqual(usesOf(ws, index, "Query.select"), [], "Query.select is defined but never used");
+	assert.ok(fileGraph(index).get("pkg/schema.py"), "the graph comes from SCIP when present");
+});
+
+test("/index (headless): the model describes each source file once, saved signed in the project's .pi-micro folder; lookup related answers", async (t) => {
+	const indexDir = mkdtempSync(join(tmpdir(), "pim-ixd-"));
+	const { session, faux, cwd, events } = await harness(t, { env: { PI_MICRO_INDEX_DIR: indexDir, PI_MICRO_TOOLS_DIR: mkdtempSync(join(tmpdir(), "pim-tools-")) } });
+	mkdirSync(join(cwd, "pkg"));
+	mkdirSync(join(cwd, "tests"));
+	writeFileSync(join(cwd, "pkg/schema.py"), PY);
+	writeFileSync(join(cwd, "pkg/util.py"), "def helper(x):\n    return x\n");
+	writeFileSync(join(cwd, "tests/test_schema.py"), "from pkg.schema import Schema\n");
+	const asked: string[] = [];
+	const describe = (ctx: Context) => {
+		const p = seen(ctx);
+		asked.push(/the file (\S+)/.exec(p)?.[1] ?? "?");
+		return p.includes("pkg/util.py")
+			? say("FILE: Small shared helpers.\nhelper: returns its input unchanged")
+			: say("FILE: Table schema helpers.\ntruncate_upper_bound: cuts a string so it stays an upper bound for column statistics");
+	};
+	faux.setResponses([describe as never, describe as never] );
+	await session.prompt("/index", {});
+	assert.deepEqual(asked, ["pkg/util.py", "pkg/schema.py"], "source files only, the most used first");
+	const file = join(cwd, ".pi-micro/index.json");
+	const saved = loadIndex(file, { ...process.env, PI_MICRO_INDEX_DIR: indexDir });
+	assert.ok(saved?.notes?.["pkg/schema.py"]?.defs.truncate_upper_bound, "notes saved, signed, in the project");
+	assert.ok(events().some((e) => e.event === "index_notes" && e.described === 2));
+	// Nothing changed: nothing is described again.
+	await session.prompt("/index", {});
+	assert.equal(asked.length, 2);
+	assert.ok(events().filter((e) => e.event === "index_notes").at(-1)?.described === 0);
 });
