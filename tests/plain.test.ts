@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
-import { cannotIn, hedgeIn, rewordedErrors, unfinished } from "../extensions/lib/finish.ts";
+import { cannotIn, hedgeIn, rewordedErrors, ripples, unfinished } from "../extensions/lib/finish.ts";
 import { JARGON_MAX, jargonShare, jargonWords, sideChat, swapJargon, TEACH } from "../extensions/lib/plain.ts";
 import { envProblem, frames, whereBlock } from "../extensions/lib/trace.ts";
 import { call, fakeUI, harness, say, seen } from "./helpers.ts";
@@ -208,4 +208,24 @@ test("reworded errors: a near copy is flagged against the closest existing messa
 	const out = rewordedErrors(diff, () => file);
 	assert.equal(out.length, 1, `«end» beside «start» is a different case: ${out.join("\n")}`);
 	assert.match(out[0], /schema\.py:7 words an error differently from line 4[^«]*«Cannot update to a column that will be deleted: \{parent_path\}» vs «Cannot update a column that will be deleted: \{full_name\}»/);
+});
+
+test("finish: a name the change stopped using that other lines still use is a ripple to check (seen live: iceberg-4525)", () => {
+	const diff = [
+		"diff --git a/pkg/sql.py b/pkg/sql.py",
+		"--- a/pkg/sql.py",
+		"+++ b/pkg/sql.py",
+		"@@ -3,3 +3,4 @@ class Catalog:",
+		"     def create(self, props):",
+		"-        props = props if props else Props.NAMESPACE_MINIMAL_PROPERTIES",
+		"+        props = dict(props)",
+		"+        props[\"exists\"] = \"true\"",
+		"         self.write(props)",
+	].join("\n");
+	const now = "class Catalog:\n    def create(self, props):\n        props = dict(props)\n        props[\"exists\"] = \"true\"\n        self.write(props)\n\n    def remove(self, keys):\n        for k, v in Props.NAMESPACE_MINIMAL_PROPERTIES.items():\n            self.insert(k, v)\n";
+	const got = ripples(diff, (p) => (p === "pkg/sql.py" ? now : null));
+	assert.equal(got.length, 1);
+	assert.match(got[0], /^pkg\/sql\.py:8 still uses NAMESPACE_MINIMAL_PROPERTIES, which your change stopped using/);
+	// Nothing left behind: no ripple.
+	assert.deepEqual(ripples(diff, () => now.replace("Props.NAMESPACE_MINIMAL_PROPERTIES.items()", "{}.items()")), []);
 });

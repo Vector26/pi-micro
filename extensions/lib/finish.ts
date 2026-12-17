@@ -152,3 +152,41 @@ function sentenceOf(text: string, re: RegExp): string | null {
 export const hedgeIn = (text: string) => sentenceOf(text, HEDGE);
 /** The model says something was not done. */
 export const cannotIn = (text: string) => sentenceOf(text, CANNOT);
+
+const NAME = /\b[A-Za-z_][A-Za-z0-9_]{5,}\b/g;
+const COMMON = new Set("return lambda import static public private protected string number boolean object values length append extend update delete insert select result except finally assert isinstance super".split(" "));
+
+/**
+ * Code the change left behind: a name the change stopped using in one place (a constant, a helper, a key) that other
+ * lines of the changed files still use. Seen live (iceberg-4525): create_namespace stopped using
+ * NAMESPACE_MINIMAL_PROPERTIES and always wrote the marker itself; the removal path 200 lines down still inserted it
+ * again, so removing the last property crashed, and no test the model wrote went there. At most 4.
+ */
+export function ripples(diff: string, read: (path: string) => string | null, check = ""): string[] {
+	const files = parseDiff(diff).filter((f) => isCodePath(f.path) && !f.deleted && !isTestPath(f.path, check));
+	const added = new Set(files.flatMap((f) => f.added.flatMap(([, l]) => l.match(NAME) ?? [])));
+	const out: string[] = [];
+	for (const f of files) {
+		const gone = [...new Set(f.removed.flatMap((l) => (l.trim().startsWith("#") || l.trim().startsWith("//") ? [] : (l.match(NAME) ?? []))))].filter(
+			(n) => !added.has(n) && !COMMON.has(n.toLowerCase()) && (/[A-Z_]/.test(n.slice(1)) || n.length >= 8),
+		);
+		if (!gone.length) continue;
+		for (const g of files) {
+			const text = read(g.path);
+			if (!text) continue;
+			const mine = new Set(g.added.map(([n]) => n));
+			const lines = text.split("\n");
+			for (const name of gone) {
+				const re = new RegExp(`\\b${name}\\b`);
+				// Where the name is defined is not a use to check.
+				const defines = new RegExp(`^\\s*(?:(?:export\\s+)?(?:const|let|var|def|class|function)\\s+)?${name}\\s*[:=(]`);
+				const uses = lines.map((l, i) => [i + 1, l] as const).filter(([n, l]) => !mine.has(n) && re.test(l) && !defines.test(l) && !/^\s*(#|\/\/|\*)/.test(l));
+				if (uses.length && uses.length <= 5 && out.length < 4)
+					out.push(
+						`${g.path}:${uses[0][0]} still uses ${name}, which your change stopped using in ${f.path}: check that this code still agrees with your change (run that path in a test)`,
+					);
+			}
+		}
+	}
+	return out;
+}
