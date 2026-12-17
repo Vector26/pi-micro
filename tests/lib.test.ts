@@ -393,3 +393,10 @@ test("flow: a change request is told apart from a question; a call written as a 
 	assert.equal(asksForChange("I want a small program to keep my shopping list"), false, "not imperative: left to what the model attempts");
 	assert.equal(textToolCall("I'll start with the `brief`.\n\n<brief>\n**Summary**: Implement ancestor checks\n</brief>"), "brief");
 });
+
+test("flow: write targets are read quote-aware (seen live: iceberg-4748, a multi-line sed changed code past the test-first gate)", () => {
+	assert.deepEqual(writeTargets("sed -i '/self._transaction = transaction/a \\\n    def f(self):\\n        pass' pkg/schema.py"), ["pkg/schema.py"]);
+	assert.deepEqual(writeTargets("sed -i '1ifrom __future__ import annotations\\n' pkg/schema.py"), ["pkg/schema.py"]);
+	assert.deepEqual(writeTargets('echo "a > b; c" && python3 x.py < in.txt 2>&1'), [], "quoted > and ; are text, < is input");
+	assert.deepEqual(writeTargets("python3 x.py >out.txt 2>err.log"), ["out.txt"]);
+});

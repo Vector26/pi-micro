@@ -587,3 +587,20 @@ test("brief: a pytest file run as a plain script becomes a pytest run; the test-
 	assert.equal(events().filter((e) => e.event === "check_fixed").length, 1);
 	assert.match(views[4], /this step has no failing test yet[\s\S]*The check `python3 -m pytest -q tests\/test_calc\.py` passes now; its last line: «1 passed in 0\.01s»\. If your test fails when you run it, the check does not run it/);
 });
+
+test("test-first gate: a multi-line sed on code is held like an edit (seen live: iceberg-4748)", async (t) => {
+	const { session, faux, cwd } = await harness(t, { check: async () => summarize(0, "1 passed in 0.01s", 1) });
+	writeFileSync(join(cwd, "calc.py"), "def add(a, b):\n    return a - b\n");
+	const { views, step } = recorder();
+	faux.setResponses([
+		step(() => call("brief", BRIEF)),
+		step(() => call("agenda", { op: "plan", items: ["add sub"] })),
+		step(() => call("bash", { command: "sed -i '/return a - b/a \\\ndef sub(a, b):\\n    return a - b' calc.py" })),
+		step(() => call("agenda", { op: "block", note: "test stops here" })),
+		step(() => say("NOT DONE: stopped on purpose in this test.")),
+	]);
+	await session.prompt("Add a sub function to calc.py");
+	await session.agent.waitForIdle();
+	assert.match(views[3], /\[pi-micro gate\] Not changed: calc\.py is code, and this step has no failing test yet/);
+	assert.equal(readFileSync(join(cwd, "calc.py"), "utf8"), "def add(a, b):\n    return a - b\n", "nothing ran");
+});
