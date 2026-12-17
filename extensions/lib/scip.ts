@@ -13,6 +13,8 @@ import { join } from "node:path";
 export interface ScipData {
 	defs: Record<string, string>;
 	uses: Record<string, string[]>;
+	/** Each file's index stamp (mtime:size) when the indexer read it: a file changed since has its uses read again by name. */
+	stamps?: Record<string, string>;
 }
 
 class Reader {
@@ -193,7 +195,15 @@ export interface ScipRun {
  * Runs every indexer whose language the project has, each writing <outDir>/<bin>.scip, and reads them.
  * Static analysis only (no project code runs); fails open per language.
  */
-export async function runScip(ws: string, files: string[], outDir: string, signal?: AbortSignal, env: NodeJS.ProcessEnv = process.env, timeoutMs = 30 * 60_000): Promise<{ data?: ScipData; runs: ScipRun[] }> {
+export async function runScip(
+	ws: string,
+	files: string[],
+	outDir: string,
+	signal?: AbortSignal,
+	env: NodeJS.ProcessEnv = process.env,
+	timeoutMs = 30 * 60_000,
+	background = false,
+): Promise<{ data?: ScipData; runs: ScipRun[] }> {
 	const runs: ScipRun[] = [];
 	let data: ScipData | undefined;
 	for (const ix of INDEXERS) {
@@ -206,6 +216,8 @@ export async function runScip(ws: string, files: string[], outDir: string, signa
 		const out = join(outDir, `${ix.bin}.scip`);
 		const code = await new Promise<number | null>((resolve) => {
 			const p = spawn(bin, ix.args(out), { cwd: ws, stdio: "ignore", signal, timeout: timeoutMs, env });
+			// In the background the indexer never keeps a finished session waiting.
+			if (background) p.unref();
 			p.on("error", () => resolve(-1));
 			p.on("close", (c) => resolve(c));
 		});

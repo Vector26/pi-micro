@@ -301,7 +301,8 @@ def agent(variant, code, prompt, run_dir, ws, meta):
         env["PI_CODING_AGENT_DIR"] = str(agent_dir)
         return ["pi", "--no-extensions", "--no-skills", "--no-prompt-templates", "-e", str(code / "extensions/safety.ts"),
                 "--provider", PROVIDER, "--model", MODEL, "--thinking", "low", "-p", prompt], env
-    env |= {"PI_MICRO_AGENT_DIR": str(agent_dir), "PI_MICRO_PROVIDER": PROVIDER, "PI_MICRO_MODEL": MODEL}
+    # The code index (dev builds an exact call map, about 26 MB for pyiceberg) stays with the run, not in the shared folder.
+    env |= {"PI_MICRO_AGENT_DIR": str(agent_dir), "PI_MICRO_PROVIDER": PROVIDER, "PI_MICRO_MODEL": MODEL, "PI_MICRO_INDEX_DIR": str(run_dir / "index")}
     if variant == "dev":
         env |= {"PI_MICRO_WEB": "1", "PI_MICRO_SEARCH_URL": SEARCH_URL, "PI_MICRO_WEB_DENY": ",".join(meta["deny"])}
     return [str(code / "bin/pi-micro"), "-p", prompt], env

@@ -16,7 +16,8 @@
  * turn_end/agent_end handlers. Anything that must reach the model is therefore either put in
  * the context hook (pin) or a tool result (check outcome), or queued while the turn is still running.
  */
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join, relative } from "node:path";
 import { complete, StringEnum, Type } from "@mariozechner/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
@@ -94,7 +95,9 @@ import {
 	parseNotes,
 	related,
 	saveIndex,
+	scipStale,
 	searchIndex,
+	stampOf,
 	usesOf,
 } from "./lib/index.ts";
 import { cannotIn, hedgeIn, rewordedErrors, ripples, unfinished } from "./lib/finish.ts";
@@ -1037,6 +1040,43 @@ export default function piMicro(pi: ExtensionAPI) {
 		return codeIndex;
 	}
 
+	/**
+	 * The exact call map (SCIP), built in the background when a request comes in and the saved one is missing or more than
+	 * a tenth out of date: lookups answer from it as soon as it is there, and from names until then. No /index needed.
+	 * The raw indexer output goes to a temporary folder; the result is saved with the rest of the index, signed.
+	 */
+	let scipJob: Promise<void> | undefined;
+	const scipStop = new AbortController();
+	function autoScip(cwd: string): void {
+		if (scipJob || !on("index") || process.env.PI_MICRO_SCIP === "0") return;
+		scipJob = (async () => {
+			const t0 = Date.now();
+			const idx = await currentIndex(cwd, scipStop.signal);
+			const files = Object.keys(idx.files);
+			if (idx.scip && scipStale(idx).length <= files.length / 10) return;
+			const stamps = Object.fromEntries(Object.entries(idx.files).map(([f, e]) => [f, stampOf(e)]));
+			const out = mkdtempSync(join(tmpdir(), "pim-scip-"));
+			try {
+				const r = await runScip(cwd, files, out, scipStop.signal, process.env, 10 * 60_000, true);
+				if (r.data && !scipStop.signal.aborted) {
+					codeIndex = { ...(await currentIndex(cwd, scipStop.signal)), scip: { ...r.data, stamps } };
+					try {
+						saveIndex(indexFile, codeIndex);
+					} catch {
+						/* the index is a cache */
+					}
+				}
+				log("index_scip", { auto: true, ms: Date.now() - t0, defs: Object.keys(r.data?.defs ?? {}).length, runs: r.runs });
+			} finally {
+				rmSync(out, { recursive: true, force: true });
+			}
+		})().catch((e) => log("index_scip_failed", { error: String(e).slice(0, 200) }));
+	}
+
+	pi.on("session_shutdown", async () => {
+		scipStop.abort();
+	});
+
 	async function queryVector(text: string, signal?: AbortSignal): Promise<number[] | undefined> {
 		if (!cfg.embedUrl) return undefined;
 		try {
@@ -1431,6 +1471,7 @@ export default function piMicro(pi: ExtensionAPI) {
 		if (ctx.hasUI && laterAsks && state.brief?.decisions?.length) parts.push(`DECIDED BY THE USER while working: ${state.brief.decisions.slice(-laterAsks).join(" | ")}`);
 		// Where the request most likely lives, measured once per goal: a weak model starts reading there.
 		if (on("index") && (now === "understand" || now === "plan")) {
+			autoScip(ctx.cwd);
 			if (localized.goal !== state.goal) {
 				try {
 					localized = { goal: state.goal, line: localize(ctx.cwd, await currentIndex(ctx.cwd), state.goal) };

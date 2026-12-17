@@ -1,13 +1,13 @@
 /** The code index: graph lookups, BM25 ranking, incremental rebuilds, optional vectors, and its use in a session. */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
-import { buildIndex, defsOf, embedChunks, enclosing, fileGraph, hitLine, indexPath, loadIndex, localize, makeLocal, noteParts, notesTodo, parseNotes, related, saveIndex, searchIndex, symbolsOf, usesOf, words } from "../extensions/lib/index.ts";
+import { buildIndex, defsOf, embedChunks, enclosing, fileGraph, hitLine, indexPath, loadIndex, localize, makeLocal, noteParts, notesTodo, parseNotes, related, saveIndex, scipStale, searchIndex, stampOf, symbolsOf, usesOf, words } from "../extensions/lib/index.ts";
 import { readScip, symbolName, symbolsNamed } from "../extensions/lib/scip.ts";
-import { call, harness, say, seen } from "./helpers.ts";
+import { call, harness, say, seen, until } from "./helpers.ts";
 
 const JAVA = `package org.example;
 
@@ -297,4 +297,53 @@ test("/index (headless): the model describes each source file once, saved signed
 	await session.prompt("/index", {});
 	assert.equal(asked.length, 2);
 	assert.ok(events().filter((e) => e.event === "index_notes").at(-1)?.described === 0);
+});
+
+const SEL_SYM = "scip-python python project 0.1 `pkg.schema`/Schema#select().";
+
+/** The SCIP output for project(): Schema.select defined at pkg/schema.py:6, called at :11. */
+function selectScip(): Uint8Array {
+	const occ = (line: number, symbol: string, roles = 0) => pb([[1, [line - 1, 4, 10]], [2, symbol], ...(roles ? [[3, roles] as [number, number]] : [])]);
+	return pb([[2, pb([[1, "pkg/schema.py"], [2, occ(6, SEL_SYM, 1)], [2, occ(11, SEL_SYM)]])]]);
+}
+
+test("index exact (SCIP): a file changed since the indexer read it has its uses read again by name", () => {
+	const ws = project();
+	const built = buildIndex(ws).index;
+	const index = { ...built, scip: { ...readScip(selectScip()), stamps: Object.fromEntries(Object.entries(built.files).map(([f, e]) => [f, stampOf(e)])) } };
+	assert.deepEqual(scipStale(index), []);
+	assert.deepEqual(usesOf(ws, index, "Schema.select", true), ["pkg/schema.py:11: return self.select(ids)"]);
+	// The model adds two lines at the top: SCIP's line 11 is now line 13.
+	writeFileSync(join(ws, "pkg/schema.py"), `# one\n# two\n${PY}`);
+	const next = buildIndex(ws, index).index;
+	assert.deepEqual(scipStale(next), ["pkg/schema.py"]);
+	assert.deepEqual(usesOf(ws, next, "Schema.select", true), ["pkg/schema.py:13: return self.select(ids)"], "read again by name, at its new line");
+});
+
+test("index exact (SCIP): the call map builds itself in the background on a request, saved signed with the index; no /index needed", async (t) => {
+	const tools = mkdtempSync(join(tmpdir(), "pim-tools-"));
+	const fixture = join(tools, "fixture.scip");
+	writeFileSync(fixture, selectScip());
+	mkdirSync(join(tools, "node_modules/.bin"), { recursive: true });
+	const fake = join(tools, "node_modules/.bin/scip-python");
+	writeFileSync(fake, `#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ "$1" = "--output" ]; then cp "${fixture}" "$2"; fi\n  shift\ndone\n`);
+	chmodSync(fake, 0o755);
+	const indexDir = mkdtempSync(join(tmpdir(), "pim-ixd-"));
+	const env = { PI_MICRO_SCIP: "1", PI_MICRO_TOOLS_DIR: tools, PI_MICRO_INDEX_DIR: indexDir };
+	const { session, faux, cwd, events } = await harness(t, { env });
+	mkdirSync(join(cwd, "pkg"));
+	writeFileSync(join(cwd, "pkg/schema.py"), PY);
+	writeFileSync(join(cwd, "pkg/util.py"), "def helper(x):\n    return x\n");
+	faux.setResponses([call("read", { path: "pkg/util.py" }), say("Schema.select is called in prune_columns.")]);
+	await session.prompt("Where is Schema.select called in this project?");
+	await session.agent.waitForIdle();
+	await until(() => events().some((e) => e.event === "index_scip"), 10_000);
+	const ev = events().find((e) => e.event === "index_scip");
+	assert.equal(ev.auto, true);
+	assert.equal(ev.defs, 1);
+	const saved = loadIndex(indexPath(cwd, { ...process.env, ...env }), { ...process.env, ...env });
+	assert.equal(saved?.scip?.defs[SEL_SYM], "pkg/schema.py:6", "saved, signed, with the rest of the index");
+	assert.ok(saved?.scip?.stamps?.["pkg/schema.py"], "with the stamp of each file it read");
+	assert.deepEqual(usesOf(cwd, saved as never, "Schema.select", true), ["pkg/schema.py:11: return self.select(ids)"]);
+	assert.ok(!readFileSync(fake, "utf8").includes("rm "), "fixture sanity");
 });

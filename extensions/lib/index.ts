@@ -419,10 +419,36 @@ export function defsOf(index: CodeIndex, name: string): Hit[] {
 }
 
 /** file:line of every use of `name` (calls only when `callsOnly`), in files whose index says they use it. */
+/** A file's index stamp: SCIP data remembers it, so a file changed since is known. */
+export function stampOf(e: FileEntry): string {
+	return `${e.mtime}:${e.size}`;
+}
+
+/** Files changed (or added) since the SCIP indexer read them: its line numbers there are out of date. */
+export function scipStale(index: CodeIndex): string[] {
+	const stamps = index.scip?.stamps;
+	if (!stamps) return [];
+	return Object.entries(index.files)
+		.filter(([f, e]) => stamps[f] !== stampOf(e))
+		.map(([f]) => f);
+}
+
 export function usesOf(ws: string, index: CodeIndex, name: string, callsOnly = false, scope: "all" | "tests" = "all", max = 40): string[] {
 	const exact = index.scip ? exactUses(ws, index, name, scope, max) : undefined;
-	if (exact) return exact;
 	const bare = name.split(".").pop() ?? name;
+	if (exact) {
+		// Files changed since SCIP read them (the model's own edits): their uses are read again by name.
+		const stale = new Set(scipStale(index));
+		if (!stale.size) return exact;
+		const out = exact.filter((u) => !stale.has(u.slice(0, u.indexOf(":"))));
+		const fresh = usesByName(ws, { ...index, files: Object.fromEntries(Object.entries(index.files).filter(([f]) => stale.has(f))) }, bare, callsOnly, scope, max);
+		return [...out, ...fresh].slice(0, max);
+	}
+	return usesByName(ws, index, bare, callsOnly, scope, max);
+}
+
+/** Uses of a bare name by reading the files that mention it (no SCIP: same-named words count too). */
+function usesByName(ws: string, index: CodeIndex, bare: string, callsOnly: boolean, scope: "all" | "tests", max: number): string[] {
 	const re = new RegExp(`(?<![\\w$])${bare.replace(/\$/g, "\\$")}${callsOnly ? "\\s*\\(" : "(?![\\w$])"}`);
 	const def = new RegExp(`^\\s*(?:(?:async\\s+)?def|class)\\s+${bare}\\b`);
 	const out: string[] = [];
