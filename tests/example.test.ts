@@ -139,7 +139,7 @@ test("brief (headless): a comment-only command is refused with the next move, an
 	]);
 	await session.prompt("truncate_upper_bound_text_string can return a lone surrogate");
 	await session.agent.waitForIdle();
-	assert.match(views[1], /only comments, so it ran nothing[^\n]*UNDERSTAND: nobody can answer questions in this run[^\n]*call brief/);
+	assert.match(views[1], /only comments, so it ran nothing[^\n]*You cannot edit yet: edit and write are switched off until your brief is accepted: call brief now[^\n]*UNDERSTAND: nobody can answer questions in this run[^\n]*call brief/);
 	assert.match(views[2], /Brief recorded/);
 	assert.ok(events().some((e) => e.event === "brief" && e.criteria === 2), "two criteria read from one numbered line");
 });
@@ -221,4 +221,19 @@ test("an environment problem the run got past (a check command not found, then a
 	await session.agent.waitForIdle();
 	const open: string[] = JSON.parse(readFileSync(result, "utf8")).open;
 	assert.deepEqual(open.filter((o) => o.startsWith("environment")), []);
+});
+
+test("understand (headless): an edit written as text before the brief is not the end; the model is told how to unlock edit (seen live: iceberg-4382)", async (t) => {
+	const { session, faux } = await harness(t);
+	const views: string[] = [];
+	const step = (fn: () => unknown) => ((ctx: Context) => (views.push(seen(ctx)), fn())) as never;
+	faux.setResponses([
+		step(() => say('```json\n{"edits": [{"oldText": "    return x", "newText": "    return y", "path": "a.py"}]}\n```')),
+		step(() => call("brief", { summary: "Fix the conversion so a fractional string raises.", criteria: "- converting '1.5' to int raises ValueError", check: "python3 -m pytest -q" })),
+		step(() => say("ok")),
+	]);
+	await session.prompt("Converting the string 1.5 to an integer type should raise, but it truncates");
+	await session.agent.waitForIdle();
+	assert.ok(views.length >= 2, "the run went on after the text edit");
+	assert.match(views[1], /edit call written as text[^\n]*You cannot edit yet[^\n]*call brief now/);
 });

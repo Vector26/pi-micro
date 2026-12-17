@@ -113,6 +113,7 @@ import {
 	requireToolCall,
 	reviewList,
 	textToolCall,
+	TOOLS_FOR,
 	writeTargets,
 } from "./lib/flow.ts";
 import { GateTracker } from "./lib/gates.ts";
@@ -1435,6 +1436,16 @@ export default function piMicro(pi: ExtensionAPI) {
 
 	// ---------------------------------------------------------------- gates
 
+	/**
+	 * Why a tool is missing in this phase and what unlocks it. Seen live (iceberg-4382): the model had the fix, edit was
+	 * not offered before the brief, and it sent `# I will use edit.` as bash 7 times, then wrote the edit as text.
+	 */
+	function lockedNote(tool: string, now: Phase | null): string {
+		if (!now || (TOOLS_FOR[now] ?? [tool]).includes(tool)) return "";
+		const unlock = now === "understand" ? "brief is accepted: call brief now (summary, criteria, check)" : "plan has steps: call agenda op=plan now";
+		return ` You cannot ${tool} yet: edit and write are switched off until your ${unlock}. Then ${tool} works.`;
+	}
+
 	/** Code files (not tests) a call would change; [] when it changes none or only tests. */
 	function codeTargets(tool: string, input: Record<string, unknown>): string[] {
 		const paths = tool === "write" || tool === "edit" ? [String(input.path ?? "")] : tool === "bash" ? writeTargets(String(input.command ?? "")) : [];
@@ -1468,7 +1479,9 @@ export default function piMicro(pi: ExtensionAPI) {
 			const found = gates.check(event.toolName, input);
 			if (found) {
 				// Before the brief and the plan edit and write are not offered: a blocked model is shown the way on.
-				const blocked = now === "understand" || now === "plan" ? `${found} ${phaseLine(now, state, facts(), ctx.hasUI)}` : found;
+				const early = now === "understand" || now === "plan";
+				if (early && /only comments/.test(found) && now === "understand") wantedChange = true;
+				const blocked = early ? `${found}${/only comments/.test(found) ? lockedNote("edit", now) : ""} ${phaseLine(now, state, facts(), ctx.hasUI)}` : found;
 				log("gate_block", { tool: event.toolName, reason: blocked.slice(0, 160) });
 				return { block: true, reason: blocked };
 			}
@@ -1605,7 +1618,8 @@ export default function piMicro(pi: ExtensionAPI) {
 			nudge = `[pi-micro] Your ${native.name} call is inside your ${where} as markup, so it did not run: ${native.call}\nMake it now as a real ${native.name} tool call.`;
 		} else if (asText) {
 			// Small models often print the call instead of making it: nothing ran.
-			nudge = `[pi-micro] Your reply contains a ${asText} call written as text. Text does not run: make the ${asText} tool call itself.`;
+			nudge = `[pi-micro] Your reply contains a ${asText} call written as text. Text does not run: make the ${asText} tool call itself.${lockedNote(asText, now)}`;
+			if (now === "understand" && (asText === "edit" || asText === "write")) wantedChange = true;
 		} else if (now === "done" || now === "review") {
 			const bad = on("claims") ? badCitations(ctx.cwd, reply, state.brief?.check) : [];
 			// Seen live: an answer showed `$ python3 split.py 120 4 15` printing 30.00; the program printed 34.50.

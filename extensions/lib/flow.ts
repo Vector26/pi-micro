@@ -137,7 +137,7 @@ export function reviewList(s: MicroState): string {
 }
 
 const TOOL_NAMES = "brief|agenda|write|edit|read|bash|propose_action";
-const TEXT_CALL = new RegExp(`\\b(${TOOL_NAMES})\\s*\\(\\s*\\w+\\s*=|"name"\\s*:\\s*"(${TOOL_NAMES})"|<tool_call>\\s*\\{?\\s*"?(${TOOL_NAMES})?`);
+const TEXT_CALL = new RegExp(`\\b(${TOOL_NAMES})\\s*\\(\\s*\\w+\\s*=|"name"\\s*:\\s*"(${TOOL_NAMES})"|<tool_call>\\s*\\{?\\s*"?(${TOOL_NAMES})?|"(?:old|new)Text"\\s*:`);
 
 /**
  * Gemma 4's own tool-call markup left in the reply or the reasoning (`<|tool_call>call:bash{command:<|"|>ls<|"|>}<tool_call|>`):
@@ -156,7 +156,7 @@ export function nativeToolCall(s: string): { name: string; call: string } | null
 /** A tool call the model wrote as text (it never runs): the tool's name, or null. */
 export function textToolCall(reply: string): string | null {
 	const m = TEXT_CALL.exec(reply);
-	return m ? (m[1] ?? m[2] ?? m[3] ?? "tool") : null;
+	return m ? (m[1] ?? m[2] ?? m[3] ?? (m[0].startsWith('"') ? "edit" : "tool")) : null;
 }
 
 const CODE_EXT = new Set([".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".rb", ".php", ".swift", ".sh", ".lua"]);

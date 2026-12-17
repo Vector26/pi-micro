@@ -344,6 +344,8 @@ test("flow: a tool call written as text is recognised; prose is not", () => {
 	assert.equal(textToolCall('I will call brief.\n```python\nbrief(\n    summary="Fix roman.py",\n    check="python3 -m pytest"\n)\n```'), "brief");
 	assert.equal(textToolCall('{"name": "agenda", "arguments": {"op": "plan"}}'), "agenda");
 	assert.equal(textToolCall("<tool_call>write"), "write");
+	// Seen live (iceberg-4382): the fix as an edit's JSON in a ```json block, then the run ended unfixed.
+	assert.equal(textToolCall('```json\n{\n  "edits": [\n    {\n      "oldText": "x = 1",\n      "newText": "x = 2"'), "edit");
 	assert.equal(textToolCall("I will read (carefully) the file and then edit it."), null);
 	assert.equal(textToolCall("Run `python3 -m pytest -q` to check."), null);
 	// Gemma 4's own markup, seen live inside the reasoning of a reply that then stopped.
