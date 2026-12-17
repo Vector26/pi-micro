@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
 import { buildIndex, defsOf, embedChunks, enclosing, fileGraph, hitLine, indexPath, loadIndex, localize, makeLocal, noteParts, notesTodo, parseNotes, related, saveIndex, searchIndex, symbolsOf, usesOf, words } from "../extensions/lib/index.ts";
-import { readScip, symbolName } from "../extensions/lib/scip.ts";
+import { readScip, symbolName, symbolsNamed } from "../extensions/lib/scip.ts";
 import { call, harness, say, seen } from "./helpers.ts";
 
 const JAVA = `package org.example;
@@ -258,6 +258,11 @@ test("index exact (SCIP): definitions and uses decoded; refs and callers are the
 	assert.deepEqual(data.uses, { [SEL]: ["pkg/schema.py:11"] });
 	assert.deepEqual(symbolName(SEL), { name: "select", parent: "Schema" });
 	assert.deepEqual(symbolName("scip-typescript npm pkg 1.0 src/`a.ts`/helper()."), { name: "helper" });
+	// Seen on pyiceberg: a method's parameters are symbols too; a lookup by the method's name must not list them.
+	assert.deepEqual(symbolName("scip-python python project 0.1 `pyiceberg.catalog.sql`/SqlCatalog#update_namespace_properties().(namespace)"), { name: "namespace" });
+	assert.deepEqual(symbolName("scip-python python project 0.1 `pyiceberg.catalog.sql`/IcebergNamespaceProperties#NAMESPACE_MINIMAL_PROPERTIES."), { name: "NAMESPACE_MINIMAL_PROPERTIES", parent: "IcebergNamespaceProperties" });
+	assert.deepEqual(symbolName("scip-java maven g 1 org/example/Foo#bar(+1)."), { name: "bar", parent: "Foo" });
+	assert.deepEqual(symbolsNamed({ defs: { [SEL]: "a:1", [`${SEL.slice(0, -1)}(ids)`]: "a:2" }, uses: {} }, "Schema.select"), [SEL]);
 	const ws = project();
 	const index = { ...buildIndex(ws).index, scip: data };
 	assert.deepEqual(usesOf(ws, index, "Schema.select", true), ["pkg/schema.py:11: return self.select(ids)"]);

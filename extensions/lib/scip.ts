@@ -101,23 +101,64 @@ export function readScip(buf: Uint8Array, into: ScipData = { defs: {}, uses: {} 
 	return into;
 }
 
-/** The name a SCIP symbol defines and its parent: `... \`pkg.schema\`/Schema#select().` -> select, Schema. */
+/** A SCIP symbol's descriptors (https://github.com/sourcegraph/scip/blob/main/scip.proto): name + kind, outermost first. */
+export function descriptors(symbol: string): { name: string; kind: string }[] {
+	// scheme, manager, package name, version, then descriptors (spaces inside backticks belong to names).
+	let rest = symbol;
+	for (let i = 0; i < 4; i++) rest = rest.slice(rest.indexOf(" ") + 1);
+	const out: { name: string; kind: string }[] = [];
+	const NAME = /^(?:`((?:[^`]|``)*)`|([\w$+\-]+))/;
+	let i = 0;
+	while (i < rest.length) {
+		const ch = rest[i];
+		if (ch === "(" || ch === "[") {
+			// A parameter `(x)` or a type parameter `[T]`.
+			const close = rest.indexOf(ch === "(" ? ")" : "]", i);
+			if (close < 0) break;
+			out.push({ name: rest.slice(i + 1, close).replaceAll("`", ""), kind: ch === "(" ? "parameter" : "typeParameter" });
+			i = close + 1;
+			continue;
+		}
+		const m = NAME.exec(rest.slice(i));
+		if (!m) break;
+		const name = (m[1] ?? m[2]).replaceAll("``", "`");
+		i += m[0].length;
+		const suffix = rest[i];
+		if (suffix === "(") {
+			// A method: `name(disambiguator).`
+			const close = rest.indexOf(").", i);
+			if (close < 0) break;
+			out.push({ name, kind: "method" });
+			i = close + 2;
+		} else {
+			out.push({ name, kind: { "/": "namespace", "#": "type", ".": "term", ":": "meta", "!": "macro" }[suffix] ?? "term" });
+			i++;
+		}
+	}
+	return out;
+}
+
+/** The name a SCIP symbol defines and the type it belongs to: `... \`pkg.schema\`/Schema#select().` -> select, Schema. */
 export function symbolName(symbol: string): { name: string; parent?: string } | undefined {
-	const descriptors = symbol.split(" ").slice(4).join(" ");
-	const parts = [...descriptors.matchAll(/`([^`]+)`|([\w$]+)/g)].map((m) => m[1] ?? m[2]);
-	// Method disambiguators and parameter names come last in some indexers: `foo(+1).`, `(x)`.
-	const tail = descriptors.replace(/\([^)]*\)\.?$/, "");
-	const names = [...tail.matchAll(/`([^`]+)`|([\w$]+)/g)].map((m) => m[1] ?? m[2]);
-	const name = names.at(-1) ?? parts.at(-1);
-	if (!name) return undefined;
-	const parent = /[#]/.test(tail) ? names.at(-2) : undefined;
-	return { name: name.split(".").pop() ?? name, ...(parent ? { parent: parent.split(".").pop() } : {}) };
+	const d = descriptors(symbol);
+	const last = d.at(-1);
+	if (!last) return undefined;
+	const owner = d.at(-2);
+	const parent = owner && (owner.kind === "type" || (last.kind !== "parameter" && owner.kind === "method")) ? owner.name : undefined;
+	return { name: last.name.split(".").pop() ?? last.name, ...(parent ? { parent: parent.split(".").pop() } : {}) };
+}
+
+/** Symbols that a lookup by name means: definitions of functions, methods, types and fields, not parameters. */
+function lookable(symbol: string): boolean {
+	const k = descriptors(symbol).at(-1)?.kind;
+	return k === "method" || k === "type" || k === "term" || k === "macro";
 }
 
 /** Symbols whose name is `name` (or `Parent.name`). */
 export function symbolsNamed(data: ScipData, name: string): string[] {
 	const [a, b] = name.includes(".") ? [name.slice(0, name.lastIndexOf(".")).split(".").pop(), name.split(".").pop()] : [undefined, name];
 	return Object.keys(data.defs).filter((s) => {
+		if (!lookable(s)) return false;
 		const n = symbolName(s);
 		return n?.name === b && (!a || n.parent === a);
 	});
