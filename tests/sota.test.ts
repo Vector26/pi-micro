@@ -421,3 +421,31 @@ test("claims (headless): a REVIEW answer showing output the program does not pri
 	assert.match(views[5], /\[pi-micro claims\] Your answer shows output the program does not print[\s\S]*`python3 calc\.py 2 2` prints «4», not «5»/);
 	assert.equal(faux.getPendingResponseCount(), 0);
 });
+
+test("rollback: a failure the environment causes (a warning made an error, in unchanged code) never rolls the code back (seen live: iceberg-4355)", async (t) => {
+	const warned = summarize(1, ["E           UserWarning: Falling back to pure Python Avro decoder, missing Cython implementation", "", "pyiceberg/avro/decoder.py:181: UserWarning", "1 failed in 0.01s"].join("\n"), 1);
+	const { session, faux, cwd, events } = await harness(t, { check: async () => warned });
+	writeFileSync(join(cwd, "pyproject.toml"), '[tool.pytest.ini_options]\nfilterwarnings = ["error"]\n');
+	mkdirSync(join(cwd, "tests"));
+	writeFileSync(join(cwd, "tests", "test_calc.py"), "from calc import add\ndef test_add(): assert add(1, 2) == 3\n");
+	writeFileSync(join(cwd, "calc.py"), "def add(a, b):\n    return a - b\n");
+	const { views, step } = recorder();
+	const swap = (from: string, to: string) => step(() => call("edit", { path: "calc.py", edits: [{ oldText: from, newText: to }] }));
+	faux.setResponses([
+		step(() => call("brief", BRIEF)),
+		step(() => call("agenda", { op: "plan", items: ["fix add"] })),
+		step(() => call("read", { path: "calc.py" })),
+		swap("a - b", "a * b"),
+		swap("a * b", "a / b"),
+		swap("a / b", "a ** b"),
+		swap("a ** b", "a % b"),
+		swap("a % b", "a + b"),
+		step(() => call("agenda", { op: "block", note: "the environment warns" })),
+		step(() => say("NOT DONE: the check fails on an environment warning.")),
+	]);
+	await session.prompt("The test in tests/test_calc.py fails. Fix calc.py");
+	await session.agent.waitForIdle();
+	assert.equal(events().filter((e) => e.event === "rollback").length, 0, "no rollback for the environment's failure");
+	assert.match(views[4], /This failure is a warning, not a bug in your code: «UserWarning: Falling back to pure Python Avro decoder[^»]*» \(raised at pyiceberg\/avro\/decoder\.py:181[\s\S]*@pytest\.mark\.filterwarnings\("ignore:Falling back to pure Python Avro decoder, missing/);
+	assert.ok(readFileSync(join(cwd, "calc.py"), "utf8").includes("a + b"), "the last change stays");
+});

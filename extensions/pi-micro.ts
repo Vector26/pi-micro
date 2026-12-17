@@ -98,7 +98,7 @@ import {
 import { cannotIn, hedgeIn, rewordedErrors, ripples, unfinished } from "./lib/finish.ts";
 import { mutantBlock, survivors } from "./lib/mutate.ts";
 import { BRIEF_PLAIN, CASE_HINT, casesOf, EXAMPLE_QUESTION, exampleOf, JARGON_MAX, jargonShare, plainBrief, plainCases, plainMessage, USAGE_HEAD, usageOf, type SideLLM, type SideUI, sideChat, translateCorrection } from "./lib/plain.ts";
-import { envProblem, frames, whereBlock } from "./lib/trace.ts";
+import { envProblem, frames, warningAsError, whereBlock } from "./lib/trace.ts";
 import { runInSandbox, workspaceFile } from "./lib/sandbox.ts";
 import { runScip } from "./lib/scip.ts";
 import { scoutProblem, scoutPrompt, searchHits } from "./lib/scout.ts";
@@ -438,12 +438,30 @@ export default function piMicro(pi: ExtensionAPI) {
 		const where = whereBlock(frames(out, cwd), cwd);
 		const env = envProblem(out, cwd);
 		if (env) openPoints.add(`environment: ${env}`);
+		const warned = env ? null : warningAsError(out, cwd, changedFiles(cwd), state.brief?.check ?? "");
+		if (warned) openPoints.add(`environment: a warning made into an error: ${warned.warning.slice(0, 100)}`);
 		return (
 			(where ? `\n${where}` : "") +
 			(env
 				? `\n[pi-micro] This failure comes from the environment, not from your code: ${env}. Nothing can be installed here (no network). Do not change the code to work around it: tell the user (with a user present, call ask), and say so in your final answer.`
+				: "") +
+			(warned
+				? `\n[pi-micro] This failure is a warning, not a bug in your code: ${warned.text}. Do not change the code under test for it. ` +
+					`Test what you changed without that path, or mark your test with @pytest.mark.filterwarnings("ignore:${warned.warning.slice(0, 50).replace(/["\\]/g, "")}"), and say so in your final answer.`
 				: "")
 		);
+	}
+
+	/** Files this work wrote or edited, relative to the workspace. */
+	function changedFiles(cwd: string): string[] {
+		return [...new Set([...gates.written, ...gates.edited])].map((f) => relative(cwd, f));
+	}
+
+	/** Whether a failed check failed for the environment's reasons (a rollback of the code would not help). */
+	function environmental(cwd: string, r: CheckResult): boolean {
+		if (!on("trace")) return false;
+		const out = r.output ?? r.tail;
+		return !!(envProblem(out, cwd) ?? warningAsError(out, cwd, changedFiles(cwd), state.brief?.check ?? ""));
 	}
 
 	/**
@@ -1706,7 +1724,8 @@ export default function piMicro(pi: ExtensionAPI) {
 					: "CHECK passing.";
 		} else {
 			let rolled = "";
-			if (before === "build") {
+			// A failure the environment causes is not the code's: it neither counts toward nor triggers a rollback.
+			if (before === "build" && !environmental(ctx.cwd, r)) {
 				redStreak++;
 				const sig = failureSignature(r.tail);
 				sameFail = sig === lastSig ? sameFail + 1 : 1;

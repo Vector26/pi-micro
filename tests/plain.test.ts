@@ -7,7 +7,7 @@ import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
 import { cannotIn, hedgeIn, rewordedErrors, ripples, unfinished } from "../extensions/lib/finish.ts";
 import { JARGON_MAX, jargonShare, jargonWords, sideChat, swapJargon, TEACH } from "../extensions/lib/plain.ts";
-import { envProblem, frames, whereBlock } from "../extensions/lib/trace.ts";
+import { envProblem, frames, warningAsError, whereBlock } from "../extensions/lib/trace.ts";
 import { call, fakeUI, harness, say, seen } from "./helpers.ts";
 
 test("jargon meter: code-shaped and technical words count; everyday words, numbers and money do not", () => {
@@ -228,4 +228,28 @@ test("finish: a name the change stopped using that other lines still use is a ri
 	assert.match(got[0], /^pkg\/sql\.py:8 still uses NAMESPACE_MINIMAL_PROPERTIES, which your change stopped using/);
 	// Nothing left behind: no ripple.
 	assert.deepEqual(ripples(diff, () => now.replace("Props.NAMESPACE_MINIMAL_PROPERTIES.items()", "{}.items()")), []);
+});
+
+const AVRO_WARNING = [
+	"    def new_decoder(b: bytes) -> BinaryDecoder:",
+	"        try:",
+	"            from pyiceberg.avro.decoder_fast import CythonBinaryDecoder",
+	"        except ModuleNotFoundError:",
+	">           warnings.warn(\"Falling back to pure Python Avro decoder, missing Cython implementation\", stacklevel=2)",
+	"E           UserWarning: Falling back to pure Python Avro decoder, missing Cython implementation",
+	"",
+	"pyiceberg/avro/decoder.py:181: UserWarning",
+	"FAILED tests/test_reproduce_issue.py::test_rep - UserWarning: Falling back to pure Python Avro decoder",
+].join("\n");
+
+test("trace: a warning the settings make an error, raised from unchanged code, is the environment's (seen live: iceberg-4355)", () => {
+	const ws = mkdtempSync(join(tmpdir(), "pim-warn-"));
+	writeFileSync(join(ws, "pyproject.toml"), '[tool.pytest.ini_options]\nfilterwarnings = [\n  "error",\n  "ignore:unclosed file:ResourceWarning",\n]\n');
+	const w = warningAsError(AVRO_WARNING, ws, ["tests/test_reproduce_issue.py", "pyiceberg/table/metadata.py"]);
+	assert.equal(w?.warning, "Falling back to pure Python Avro decoder, missing Cython implementation");
+	assert.match(w?.text ?? "", /«UserWarning: Falling back[^»]*» \(raised at pyiceberg\/avro\/decoder\.py:181, which this work did not change\); the project's test settings turn every warning into an error/);
+	assert.equal(warningAsError(AVRO_WARNING, ws, ["pyiceberg/avro/decoder.py"]), null, "its own change warns: a real problem");
+	const plainWs = mkdtempSync(join(tmpdir(), "pim-warn-"));
+	assert.equal(warningAsError(AVRO_WARNING, plainWs), null, "warnings are not errors here: something else failed");
+	assert.ok(warningAsError(AVRO_WARNING, plainWs, [], "python -m pytest -W error -q"), "-W error on the command line");
 });

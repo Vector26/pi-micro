@@ -104,3 +104,39 @@ export function envProblem(output: string, ws: string): string | null {
 	}
 	return null;
 }
+
+/** Whether the project's test settings turn warnings into errors (pytest `filterwarnings = error` or `-W error`). */
+function warningsAreErrors(ws: string, command = ""): boolean {
+	if (/(?:^|\s)-W\s*error\b/.test(command)) return true;
+	for (const name of ["pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"]) {
+		const f = workspaceFile(ws, name);
+		if (!f) continue;
+		try {
+			const text = readFileSync(f, "utf8");
+			if (/filterwarnings\s*=\s*\[?\s*(?:#[^\n]*\n\s*)*["']?error\b/.test(text) || /addopts[^\n]*-W\s*error\b/.test(text)) return true;
+		} catch {
+			/* unreadable: not known */
+		}
+	}
+	return false;
+}
+
+/**
+ * A test that fails on a warning the project's settings turn into an error, raised from code this work did not change:
+ * the environment's, not the change's. Seen live (iceberg-4355): pyiceberg warns "Falling back to pure Python Avro
+ * decoder, missing Cython implementation" whenever the compiled decoder is absent; with filterwarnings = error every
+ * test that read a manifest failed, the model kept changing correct code for 30 minutes and was rolled back twice.
+ * Returns what to tell the model, or null.
+ */
+export function warningAsError(output: string, ws: string, changed: string[] = [], command = ""): { warning: string; text: string } | null {
+	const e = /^E\s+(\w*Warning): (.+)$/m.exec(output);
+	if (!e || !warningsAreErrors(ws, command)) return null;
+	const at = new RegExp(`^([^\\s:]+\\.\\w+):(\\d+): ${e[1]}$`, "m").exec(output);
+	const where = at ? at[1].replace(/^\.\//, "") : "";
+	if (where && changed.some((c) => c === where || c.endsWith(`/${where}`))) return null; // its own change warns: a real problem
+	const message = e[2].trim();
+	return {
+		warning: message,
+		text: `«${e[1]}: ${message.slice(0, 160)}»${at ? ` (raised at ${where}:${at[2]}, which this work did not change)` : ""}; the project's test settings turn every warning into an error`,
+	};
+}
