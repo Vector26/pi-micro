@@ -162,6 +162,34 @@ const COMMON = new Set("return lambda import static public private protected str
  * NAMESPACE_MINIMAL_PROPERTIES and always wrote the marker itself; the removal path 200 lines down still inserted it
  * again, so removing the last property crashed, and no test the model wrote went there. At most 4.
  */
+const FN_HEAD = [
+	/^(?:async\s+)?def\s+(\w+)/,
+	/^(?:export\s+)?(?:async\s+)?function\s+(\w+)/,
+	/^(?:(?:public|private|protected|static|final|synchronized|abstract)\s+)+[\w<>[\],.? ]+\s(\w+)\s*\(/,
+];
+const BRANCH = /^(?:if|elif|else|while|for|except|case|catch|\}\s*(?:else|catch))\b/;
+
+/**
+ * Where line i (0-based) runs: the nearest enclosing branch above it and the function around it, read off the
+ * indentation, e.g. " (under `if removed and not props` at line 9, in clear)". Seen live (iceberg-4525): told only that
+ * sql.py:835 still used a name, the model reasoned the line was fine and stopped; it ran only when every property was
+ * removed, which no test did.
+ */
+export function guardOf(lines: string[], i: number): string {
+	const indent = (l: string) => l.length - l.trimStart().length;
+	let level = indent(lines[i] ?? "");
+	let cond = "";
+	for (let j = i - 1; j >= 0 && level > 0; j--) {
+		const t = lines[j].trim();
+		if (!t || /^(#|\/\/|\*)/.test(t) || indent(lines[j]) >= level) continue;
+		level = indent(lines[j]);
+		const fn = FN_HEAD.map((re) => re.exec(t)).find(Boolean);
+		if (fn) return cond ? ` (under ${cond}, in ${fn[1]})` : ` (in ${fn[1]})`;
+		if (!cond && BRANCH.test(t)) cond = `\`${t.replace(/\s*[:{]\s*$/, "").slice(0, 120)}\` at line ${j + 1}`;
+	}
+	return cond ? ` (under ${cond})` : "";
+}
+
 export function ripples(diff: string, read: (path: string) => string | null, check = ""): string[] {
 	const files = parseDiff(diff).filter((f) => isCodePath(f.path) && !f.deleted && !isTestPath(f.path, check));
 	const added = new Set(files.flatMap((f) => f.added.flatMap(([, l]) => l.match(NAME) ?? [])));
@@ -183,7 +211,7 @@ export function ripples(diff: string, read: (path: string) => string | null, che
 				const uses = lines.map((l, i) => [i + 1, l] as const).filter(([n, l]) => !mine.has(n) && re.test(l) && !defines.test(l) && !/^\s*(#|\/\/|\*)/.test(l));
 				if (uses.length && uses.length <= 5 && out.length < 4)
 					out.push(
-						`${g.path}:${uses[0][0]} still uses ${name}, which your change stopped using in ${f.path}: check that this code still agrees with your change (run that path in a test)`,
+						`${g.path}:${uses[0][0]} still uses ${name}, which your change stopped using in ${f.path}${guardOf(lines, uses[0][0] - 1)}: check that this code still agrees with your change (run that path in a test)`,
 					);
 			}
 		}

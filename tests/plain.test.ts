@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
-import { cannotIn, hedgeIn, rewordedErrors, ripples, unfinished } from "../extensions/lib/finish.ts";
+import { cannotIn, guardOf, hedgeIn, rewordedErrors, ripples, unfinished } from "../extensions/lib/finish.ts";
 import { JARGON_MAX, jargonShare, jargonWords, sideChat, swapJargon, TEACH } from "../extensions/lib/plain.ts";
 import { envProblem, frames, importProblem, warningAsError, whereBlock } from "../extensions/lib/trace.ts";
 import { call, fakeUI, harness, say, seen } from "./helpers.ts";
@@ -265,4 +265,15 @@ test("trace: the project's own package not found is how the check runs, not a mi
 	assert.equal(importProblem("E   ModuleNotFoundError: No module named 'pyiceberg.table.newmod'", ws), null, "a submodule the code imports may be the code's mistake");
 	assert.equal(importProblem("E   ModuleNotFoundError: No module named 'requests'", ws), null);
 	assert.match(envProblem("E   ModuleNotFoundError: No module named 'requests'", ws) ?? "", /«requests» is listed as a dependency but is not installed/);
+});
+
+test("finish: a ripple says when its line runs: the enclosing branch and function (seen live: iceberg-4525)", () => {
+	const py = ["def clear(props, removed):", "    if removed and not props:", "        # keeps the namespace visible", "        return dict(MARKER)", "    return props"];
+	assert.equal(guardOf(py, 3), " (under `if removed and not props` at line 2, in clear)");
+	assert.equal(guardOf(py, 4), " (in clear)");
+	const ts = ["export function load(x: string) {", "\tif (!x) {", "\t\treturn DEFAULTS;", "\t}", "}"];
+	assert.equal(guardOf(ts, 2), " (under `if (!x)` at line 2, in load)");
+	const java = ["class A {", "    public static int size(List<String> xs) {", "        for (String x : xs) {", "            n += WEIGHT;", "        }"];
+	assert.equal(guardOf(java, 3), " (under `for (String x : xs)` at line 3, in size)");
+	assert.equal(guardOf(["TOP = 1", "USE = TOP"], 1), "", "top level: nothing to say");
 });

@@ -604,3 +604,32 @@ test("test-first gate: a multi-line sed on code is held like an edit (seen live:
 	assert.match(views[3], /\[pi-micro gate\] Not changed: calc\.py is code, and this step has no failing test yet/);
 	assert.equal(readFileSync(join(cwd, "calc.py"), "utf8"), "def add(a, b):\n    return a - b\n", "nothing ran");
 });
+
+test("finish: a «still uses» line is closed by a test run, not a claim; it names when the line runs (seen live: iceberg-4525)", async (t) => {
+	const fixed = (dir: string) => readFileSync(join(dir, "store.py"), "utf8").includes('{**props, "exists": "true"}');
+	const { session, faux, cwd, events } = await harness(t, {
+		check: async (_c, dir) => (fixed(dir) ? summarize(0, "1 passed in 0.01s", 1) : summarize(1, "assert create({}) == {'exists': 'true'}\n1 failed in 0.01s", 1)),
+	});
+	writeFileSync(
+		join(cwd, "store.py"),
+		'MARKER_PROPS = {"exists": "true"}\n\n\ndef create(props):\n    return props or MARKER_PROPS\n\n\ndef clear(props, removed):\n    if removed and not props:\n        # keeps the namespace visible\n        return dict(MARKER_PROPS)\n    return props\n',
+	);
+	mkdirSync(join(cwd, "tests"));
+	writeFileSync(join(cwd, "tests", "test_store.py"), "from store import create\ndef test_create(): assert create({}) == {'exists': 'true'}\n");
+	const { views, step } = recorder();
+	faux.setResponses([
+		step(() => call("brief", BRIEF)),
+		step(() => call("agenda", { op: "plan", items: ["create always writes the marker"] })),
+		step(() => call("read", { path: "store.py" })),
+		step(() => call("edit", { path: "store.py", edits: [{ oldText: "    return props or MARKER_PROPS\n", newText: '    return {**props, "exists": "true"}\n' }] })),
+		step(() => say("C1, C2: create always writes the marker; the check passes.")),
+		step(() => say("I have verified that store.py:11 correctly uses MARKER_PROPS.")),
+		step(() => say("Stopped.")),
+	]);
+	await session.prompt("Make create in store.py always write the exists marker");
+	await session.agent.waitForIdle();
+	assert.match(views[5], /\[pi-micro FINISH\] Not 100% done[\s\S]*store\.py:11 still uses MARKER_PROPS, which your change stopped using in store\.py \(under `if removed and not props` at line 9, in clear\)/);
+	assert.match(views[6], /\[pi-micro FINISH\] You answered without running anything since that list, so nothing was checked/);
+	assert.equal(events().filter((e) => e.event === "finish_evidence").length, 1);
+	assert.equal(faux.getPendingResponseCount(), 0, "asked once: then the answer stands");
+});

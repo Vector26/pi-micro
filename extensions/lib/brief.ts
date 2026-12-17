@@ -86,7 +86,7 @@ export function proseWords(text: string): number {
 /** A command that runs tests: a test runner, or a script or target named for tests (test, spec, check, verify, tox, nox, bats). */
 const RUNS_TESTS = /test|spec|check|verify|tox|nox|bats/i;
 /** A test runner named in a command. */
-const TEST_RUNNER = /\b(?:pytest|unittest|tox|nox|mvnw?|gradlew?|go test|cargo test|(?:npm|yarn|pnpm)(?: run)? test|jest|vitest|mocha|rspec|phpunit|ctest|make (?:test|check)|bats)\b/;
+export const TEST_RUNNER = /\b(?:pytest|unittest|tox|nox|mvnw?|gradlew?|go test|cargo test|(?:npm|yarn|pnpm)(?: run)? test|jest|vitest|mocha|rspec|phpunit|ctest|make (?:test|check)|bats)\b/;
 
 /**
  * The test command the request itself gives in backticks, if any. Seen live: the request said to run

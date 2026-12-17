@@ -68,6 +68,7 @@ import {
 	SLOT_HINT,
 	SLOTS,
 	scriptTestCheck,
+	TEST_RUNNER,
 	writesFiles,
 	type Brief,
 	type Slot,
@@ -296,6 +297,9 @@ export default function piMicro(pi: ExtensionAPI) {
 	let hedgeSeen: unknown;
 	let cannotNudged = false;
 	let finishNudged = false;
+	/** Check runs and test commands since the FINISH list: a «still uses» line is closed by a run, not by a claim. */
+	let runsSinceFinish = 0;
+	let evidenceNudged = false;
 	let laterAsks = 0;
 	let exampleAsked = false; // per goal: the user was asked for one concrete example before the brief
 	let programCheckRefused = false; // per goal: a brief whose check runs the program was refused once (the next stands)
@@ -400,6 +404,7 @@ export default function piMicro(pi: ExtensionAPI) {
 			// A passing check means the environment is good enough now (seen live: `pytest` was not found, then
 			// `python3 -m pytest` passed, and the user was still told a checker "is not set up").
 			if (lastCheck.ok) for (const p of [...openPoints]) if (p.startsWith("environment: ")) openPoints.delete(p);
+			runsSinceFinish++;
 			log("check", { why, ok: lastCheck.ok, code: lastCheck.code, ms: lastCheck.ms });
 			writeResult();
 			return lastCheck;
@@ -514,6 +519,7 @@ export default function piMicro(pi: ExtensionAPI) {
 	function resetFlow(): void {
 		cannotNudged = false;
 		finishNudged = false;
+		evidenceNudged = false;
 		laterAsks = 0;
 		lastGaps = [];
 		lastCheck = undefined;
@@ -1612,6 +1618,7 @@ export default function piMicro(pi: ExtensionAPI) {
 
 	pi.on("tool_call", async (event, ctx) => {
 		const input = event.input as Record<string, unknown>;
+		if (event.toolName === "bash" && TEST_RUNNER.test(String(input.command ?? ""))) runsSinceFinish++;
 		const changes = event.toolName === "write" || event.toolName === "edit" || (event.toolName === "bash" && writesFiles(String(input.command ?? "")));
 		const now = phase();
 		// The phase decides what may change: nothing before the brief and the plan, only tests until one fails.
@@ -1805,8 +1812,16 @@ export default function piMicro(pi: ExtensionAPI) {
 					: `[pi-micro] You wrote «${c}». Do it now. If it really cannot be done, end your answer with one line per missing piece: NOT DONE: <what>, because <why>.`;
 			} else if (on("finish") && !finishNudged && lastGaps.length) {
 				finishNudged = true;
+				runsSinceFinish = 0;
 				for (const g of lastGaps) openPoints.add(`unfinished: ${g}`);
 				nudge = `[pi-micro FINISH] Not 100% done (the harness read your change since the baseline):\n${lastGaps.map((g) => `- ${g}`).join("\n")}\nFinish each one. If one cannot be done, say so plainly, and why.`;
+			} else if (on("finish") && finishNudged && !evidenceNudged && !runsSinceFinish && lastGaps.some((g) => g.includes(" still uses "))) {
+				// Seen live (iceberg-4525): "I have verified that sql.py:841 correctly uses ..." with nothing run; that line was the bug.
+				evidenceNudged = true;
+				log("finish_evidence", { gaps: lastGaps.length });
+				nudge =
+					"[pi-micro FINISH] You answered without running anything since that list, so nothing was checked. A «still uses» line is closed only by " +
+					"a test that reaches it: write that test (the line says when it runs), run it, then answer.";
 			}
 		} else if (now === "understand" && !wantedChange && !asksForChange(request || state.goal) && !(ctx.hasUI && questions > 3)) {
 			// Nothing was attempted: an answered question is a finished request (print mode prints this reply).
