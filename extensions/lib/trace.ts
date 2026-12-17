@@ -4,7 +4,7 @@
  * failures that come from the environment rather than the code (a declared package not installed, a missing
  * command, no network), so a small model does not "fix" the code for them.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { workspaceFile } from "./sandbox.ts";
 
@@ -90,12 +90,43 @@ function declaredPackages(ws: string): Set<string> {
 	return out;
 }
 
+/** Where a top-level Python module is this project's own code (pkg/, src/pkg/, pkg.py, src/pkg.py), or null. */
+function ownModule(ws: string, top: string): string | null {
+	for (const rel of [top, `src/${top}`]) {
+		try {
+			const dir = join(ws, rel);
+			if (statSync(dir).isDirectory() && readdirSync(dir).some((f) => f.endsWith(".py"))) return `${rel}/`;
+		} catch {
+			/* not there */
+		}
+	}
+	for (const rel of [`${top}.py`, `src/${top}.py`]) if (existsSync(join(ws, rel))) return rel;
+	return null;
+}
+
+/**
+ * The check cannot import the project's own package: how the command runs, not the code nor the environment. Seen live
+ * (iceberg-4748): `python tests/table/test_x.py` failed with «No module named 'pyiceberg'» while pyiceberg/ was right there;
+ * the harness called it a missing dependency and rolled correct code back. Only the package itself (not a submodule the
+ * code imports, which may be a real mistake). What to tell the model, or null.
+ */
+export function importProblem(output: string, ws: string): string | null {
+	const missing = /ModuleNotFoundError: No module named '([\w]+)'/.exec(output);
+	const own = missing ? ownModule(ws, missing[1]) : null;
+	if (!missing || !own) return null;
+	return (
+		`Python cannot import «${missing[1]}», which is this project's own code (${own}): the command runs a file as a plain script, ` +
+		"so Python looks for modules next to that file instead of in the project folder. Run tests through pytest from the project folder " +
+		"(`python -m pytest -q <test file>`; call brief again to change the check). Do not change the code or add sys.path lines to the tests for this"
+	);
+}
+
 /** The failure is the environment's, not the code's: what is missing, or null. */
 export function envProblem(output: string, ws: string): string | null {
 	const missing = /ModuleNotFoundError: No module named '([\w.]+)'/.exec(output);
 	if (missing) {
 		const top = missing[1].split(".")[0];
-		if (declaredPackages(ws).has(top.toLowerCase().replace(/_/g, "-"))) return `the Python package «${top}» is listed as a dependency but is not installed here`;
+		if (!ownModule(ws, top) && declaredPackages(ws).has(top.toLowerCase().replace(/_/g, "-"))) return `the Python package «${top}» is listed as a dependency but is not installed here`;
 	}
 	const cmd = /(?:^|\n)(?:[\w/.-]*sh: )?(?:line \d+: |\d+: )?([\w.+-]+): (?:command )?not found/.exec(output);
 	if (cmd) return `the command «${cmd[1]}» is not installed here`;

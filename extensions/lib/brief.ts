@@ -5,7 +5,10 @@
  * points are settled by short questions (replies are capped at REPLY_WORDS). Headless runs
  * have nobody to ask, so the brief records assumptions instead and stands unconfirmed.
  */
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { simpleCommands, withoutHeredocBodies } from "./danger.ts";
+import { isTestPath } from "./flow.ts";
 
 export interface Brief {
 	summary: string;
@@ -155,6 +158,66 @@ export function briefProblem(
 		);
 	}
 	return null;
+}
+
+/** A Python interpreter word: python, python3, python3.12, .venv/bin/python. */
+const PYTHON = /^(?:\S*\/)?python(?:\d+(?:\.\d+)?)?$/;
+
+/** Whether the project runs its tests with pytest: the request's command, a conftest, pytest settings, or pytest installed. */
+function usesPytest(ws: string, requestCmd: string): boolean {
+	if (/\bpytest\b/.test(requestCmd)) return true;
+	if (existsSync(join(ws, "conftest.py")) || existsSync(join(ws, "tests", "conftest.py")) || existsSync(join(ws, "pytest.ini"))) return true;
+	for (const [name, section] of [
+		["pyproject.toml", "[tool.pytest"],
+		["setup.cfg", "[tool:pytest]"],
+		["tox.ini", "[pytest]"],
+	]) {
+		try {
+			if (readFileSync(join(ws, name), "utf8").includes(section)) return true;
+		} catch {
+			/* no such file */
+		}
+	}
+	try {
+		return readdirSync(join(ws, ".venv", "lib")).some((d) => existsSync(join(ws, ".venv", "lib", d, "site-packages", "pytest")));
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * A check that runs a pytest test file as a plain script (`python tests/test_x.py`) runs none of its tests: the file only
+ * defines them, so the check passes whatever they assert. Seen live (iceberg-4748): `env -u PYTHONPATH .venv/bin/python
+ * tests/table/test_x.py` first failed on the project's own import (the harness rolled correct code back), then, with
+ * sys.path patched into the test, passed with `assert False` in it: steps closed on nothing and code stayed locked for
+ * 20 minutes. Returns the same command run through pytest, or null: not such a check, the file runs its own tests
+ * (`if __name__ == "__main__"`), or the project does not use pytest. The request's own pytest command with a
+ * placeholder (`tests/<file>.py`) is used when there is one.
+ */
+export function scriptTestCheck(check: string, ws: string, requestCmd = ""): string | null {
+	const words = check.trim().split(/\s+/);
+	let i = 0;
+	if (words[0] === "env") {
+		i = 1;
+		while (i < words.length && (words[i] === "-u" || /^-/.test(words[i]) || /^\w+=/.test(words[i]))) i += words[i] === "-u" ? 2 : 1;
+	}
+	while (i < words.length && /^\w+=/.test(words[i])) i++;
+	if (!PYTHON.test(words[i] ?? "")) return null;
+	const py = i++;
+	while (i < words.length && words[i].startsWith("-")) {
+		if (words[i] === "-m" || words[i] === "-c") return null; // a module or inline code, not a script
+		i += words[i] === "-W" || words[i] === "-X" ? 2 : 1;
+	}
+	const file = words[i];
+	if (!file?.endsWith(".py") || !isTestPath(file)) return null;
+	try {
+		if (/__name__\s*==\s*["']__main__["']/.test(readFileSync(join(ws, file), "utf8"))) return null;
+	} catch {
+		/* not written yet: it will be a pytest file like the project's */
+	}
+	if (!usesPytest(ws, requestCmd)) return null;
+	if (/\bpytest\b/.test(requestCmd) && /<[^<>\s]+>/.test(requestCmd)) return requestCmd.replace(/\S*<[^<>\s]+>\S*/, file);
+	return [...words.slice(0, py + 1), ...words.slice(py + 1, i), "-m", "pytest", "-q", ...words.slice(i)].join(" ");
 }
 
 export function renderBrief(b: Brief): string {

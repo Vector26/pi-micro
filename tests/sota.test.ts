@@ -449,3 +449,30 @@ test("rollback: a failure the environment causes (a warning made an error, in un
 	assert.match(views[4], /This failure is a warning, not a bug in your code: «UserWarning: Falling back to pure Python Avro decoder[^»]*» \(raised at pyiceberg\/avro\/decoder\.py:181[\s\S]*@pytest\.mark\.filterwarnings\("ignore:Falling back to pure Python Avro decoder, missing/);
 	assert.ok(readFileSync(join(cwd, "calc.py"), "utf8").includes("a + b"), "the last change stays");
 });
+
+test("rollback: a check that cannot import the project's own code never rolls the code back (seen live: iceberg-4748)", async (t) => {
+	const noOwn = summarize(1, ["Traceback (most recent call last):", '  File "tests/test_calc.py", line 1, in <module>', "    from calc import add", "ModuleNotFoundError: No module named 'calc'"].join("\n"), 1);
+	const { session, faux, cwd, events } = await harness(t, { check: async () => noOwn });
+	mkdirSync(join(cwd, "tests"));
+	writeFileSync(join(cwd, "tests", "test_calc.py"), "from calc import add\ndef test_add(): assert add(1, 2) == 3\n");
+	writeFileSync(join(cwd, "calc.py"), "def add(a, b):\n    return a - b\n");
+	const { views, step } = recorder();
+	const swap = (from: string, to: string) => step(() => call("edit", { path: "calc.py", edits: [{ oldText: from, newText: to }] }));
+	faux.setResponses([
+		step(() => call("brief", BRIEF)),
+		step(() => call("agenda", { op: "plan", items: ["fix add"] })),
+		step(() => call("read", { path: "calc.py" })),
+		swap("a - b", "a * b"),
+		swap("a * b", "a / b"),
+		swap("a / b", "a ** b"),
+		swap("a ** b", "a % b"),
+		swap("a % b", "a + b"),
+		step(() => call("agenda", { op: "block", note: "the check cannot import calc" })),
+		step(() => say("NOT DONE: the check cannot import calc.")),
+	]);
+	await session.prompt("The test in tests/test_calc.py fails. Fix calc.py");
+	await session.agent.waitForIdle();
+	assert.equal(events().filter((e) => e.event === "rollback").length, 0, "no rollback: the code is not what fails");
+	assert.match(views[4], /This failure comes from how the check runs, not from your code: Python cannot import «calc», which is this project's own code \(calc\.py\)/);
+	assert.ok(readFileSync(join(cwd, "calc.py"), "utf8").includes("a + b"), "the last change stays");
+});

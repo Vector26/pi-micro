@@ -560,3 +560,30 @@ test("headless (UNDERSTAND): a fix request never ends on a text reply before any
 	assert.match(views[1], /\[pi-micro\] Not finished\. UNDERSTAND/);
 	assert.match(views[2], /brief call written as text/);
 });
+
+test("brief: a pytest file run as a plain script becomes a pytest run; the test-first gate shows the check's result (seen live: iceberg-4748)", async (t) => {
+	const commands: string[] = [];
+	const { session, faux, cwd, events } = await harness(t, {
+		check: async (command) => {
+			commands.push(command);
+			return summarize(0, "1 passed in 0.01s", 1);
+		},
+	});
+	writeFileSync(join(cwd, "conftest.py"), "");
+	writeFileSync(join(cwd, "calc.py"), "def add(a, b):\n    return a - b\n");
+	const { views, step } = recorder();
+	faux.setResponses([
+		step(() => call("brief", { ...BRIEF, check: "python3 tests/test_calc.py" })),
+		step(() => call("agenda", { op: "plan", items: ["fix add"] })),
+		step(() => call("write", { path: "tests/test_calc.py", content: "from calc import add\ndef test_add(): assert add(1, 2) == 3\n" })),
+		step(() => call("edit", { path: "calc.py", edits: [{ oldText: "a - b", newText: "a + b" }] })),
+		step(() => call("agenda", { op: "block", note: "test stops here" })),
+		step(() => say("NOT DONE: stopped on purpose in this test.")),
+	]);
+	await session.prompt("The test in tests/test_calc.py fails. Fix calc.py");
+	await session.agent.waitForIdle();
+	assert.match(views[1], /Your check ran tests\/test_calc\.py as a plain script: that runs none of the tests in it, so it would pass even if they fail\. The check is now `python3 -m pytest -q tests\/test_calc\.py`/);
+	assert.equal(commands[0], "python3 -m pytest -q tests/test_calc.py", "the harness runs the corrected check");
+	assert.equal(events().filter((e) => e.event === "check_fixed").length, 1);
+	assert.match(views[4], /this step has no failing test yet[\s\S]*The check `python3 -m pytest -q tests\/test_calc\.py` passes now; its last line: «1 passed in 0\.01s»\. If your test fails when you run it, the check does not run it/);
+});

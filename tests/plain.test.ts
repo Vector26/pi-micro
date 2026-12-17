@@ -7,7 +7,7 @@ import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
 import { cannotIn, hedgeIn, rewordedErrors, ripples, unfinished } from "../extensions/lib/finish.ts";
 import { JARGON_MAX, jargonShare, jargonWords, sideChat, swapJargon, TEACH } from "../extensions/lib/plain.ts";
-import { envProblem, frames, warningAsError, whereBlock } from "../extensions/lib/trace.ts";
+import { envProblem, frames, importProblem, warningAsError, whereBlock } from "../extensions/lib/trace.ts";
 import { call, fakeUI, harness, say, seen } from "./helpers.ts";
 
 test("jargon meter: code-shaped and technical words count; everyday words, numbers and money do not", () => {
@@ -252,4 +252,17 @@ test("trace: a warning the settings make an error, raised from unchanged code, i
 	const plainWs = mkdtempSync(join(tmpdir(), "pim-warn-"));
 	assert.equal(warningAsError(AVRO_WARNING, plainWs), null, "warnings are not errors here: something else failed");
 	assert.ok(warningAsError(AVRO_WARNING, plainWs, [], "python -m pytest -W error -q"), "-W error on the command line");
+});
+
+test("trace: the project's own package not found is how the check runs, not a missing dependency (seen live: iceberg-4748)", () => {
+	const ws = mkdtempSync(join(tmpdir(), "pim-own-"));
+	writeFileSync(join(ws, "pyproject.toml"), '[project]\nname = "pyiceberg"\ndependencies = ["requests"]\n');
+	mkdirSync(join(ws, "pyiceberg"));
+	writeFileSync(join(ws, "pyiceberg", "__init__.py"), "");
+	const out = "E   ModuleNotFoundError: No module named 'pyiceberg'";
+	assert.equal(envProblem(out, ws), null, "not the environment's: the package is right here");
+	assert.match(importProblem(out, ws) ?? "", /^Python cannot import «pyiceberg», which is this project's own code \(pyiceberg\/\): the command runs a file as a plain script/);
+	assert.equal(importProblem("E   ModuleNotFoundError: No module named 'pyiceberg.table.newmod'", ws), null, "a submodule the code imports may be the code's mistake");
+	assert.equal(importProblem("E   ModuleNotFoundError: No module named 'requests'", ws), null);
+	assert.match(envProblem("E   ModuleNotFoundError: No module named 'requests'", ws) ?? "", /«requests» is listed as a dependency but is not installed/);
 });

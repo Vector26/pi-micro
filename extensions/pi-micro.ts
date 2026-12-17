@@ -67,6 +67,7 @@ import {
 	renderBrief,
 	SLOT_HINT,
 	SLOTS,
+	scriptTestCheck,
 	writesFiles,
 	type Brief,
 	type Slot,
@@ -98,7 +99,7 @@ import {
 import { cannotIn, hedgeIn, rewordedErrors, ripples, unfinished } from "./lib/finish.ts";
 import { mutantBlock, survivors } from "./lib/mutate.ts";
 import { BRIEF_PLAIN, CASE_HINT, casesOf, EXAMPLE_QUESTION, exampleOf, JARGON_MAX, jargonShare, plainBrief, plainCases, plainMessage, USAGE_HEAD, usageOf, type SideLLM, type SideUI, sideChat, translateCorrection } from "./lib/plain.ts";
-import { envProblem, frames, warningAsError, whereBlock } from "./lib/trace.ts";
+import { envProblem, frames, importProblem, warningAsError, whereBlock } from "./lib/trace.ts";
 import { runInSandbox, workspaceFile } from "./lib/sandbox.ts";
 import { runScip } from "./lib/scip.ts";
 import { scoutProblem, scoutPrompt, searchHits } from "./lib/scout.ts";
@@ -438,13 +439,15 @@ export default function piMicro(pi: ExtensionAPI) {
 		const where = whereBlock(frames(out, cwd), cwd);
 		const env = envProblem(out, cwd);
 		if (env) openPoints.add(`environment: ${env}`);
-		const warned = env ? null : warningAsError(out, cwd, changedFiles(cwd), state.brief?.check ?? "");
+		const imported = env ? null : importProblem(out, cwd);
+		const warned = env || imported ? null : warningAsError(out, cwd, changedFiles(cwd), state.brief?.check ?? "");
 		if (warned) openPoints.add(`environment: a warning made into an error: ${warned.warning.slice(0, 100)}`);
 		return (
 			(where ? `\n${where}` : "") +
 			(env
 				? `\n[pi-micro] This failure comes from the environment, not from your code: ${env}. Nothing can be installed here (no network). Do not change the code to work around it: tell the user (with a user present, call ask), and say so in your final answer.`
 				: "") +
+			(imported ? `\n[pi-micro] This failure comes from how the check runs, not from your code: ${imported}.` : "") +
 			(warned
 				? `\n[pi-micro] This failure is a warning, not a bug in your code: ${warned.text}. Do not change the code under test for it. ` +
 					`Test what you changed without that path, or mark your test with @pytest.mark.filterwarnings("ignore:${warned.warning.slice(0, 50).replace(/["\\]/g, "")}"), and say so in your final answer.`
@@ -457,11 +460,11 @@ export default function piMicro(pi: ExtensionAPI) {
 		return [...new Set([...gates.written, ...gates.edited])].map((f) => relative(cwd, f));
 	}
 
-	/** Whether a failed check failed for the environment's reasons (a rollback of the code would not help). */
-	function environmental(cwd: string, r: CheckResult): boolean {
+	/** Whether a failed check failed for reasons outside the code (the environment, how the check runs): a rollback would not help. */
+	function notTheCode(cwd: string, r: CheckResult): boolean {
 		if (!on("trace")) return false;
 		const out = r.output ?? r.tail;
-		return !!(envProblem(out, cwd) ?? warningAsError(out, cwd, changedFiles(cwd), state.brief?.check ?? ""));
+		return !!(envProblem(out, cwd) ?? importProblem(out, cwd) ?? warningAsError(out, cwd, changedFiles(cwd), state.brief?.check ?? ""));
 	}
 
 	/**
@@ -762,6 +765,14 @@ export default function piMicro(pi: ExtensionAPI) {
 				if (!briefProblem(draft.summary, draft.criteria, draft.check, { programCheckOk: true })) programCheckRefused = true;
 				throw new Error(`[pi-micro] Brief not accepted: ${problem}`);
 			}
+			const asPytest = scriptTestCheck(draft.check, ctx.cwd, testCommand);
+			const checkNote = asPytest
+				? `\nYour check ran ${draft.check.split(/\s+/).find((w) => w.endsWith(".py"))} as a plain script: that runs none of the tests in it, so it would pass even if they fail. The check is now \`${asPytest}\`: use it for your own test runs too.`
+				: "";
+			if (asPytest) {
+				log("check_fixed", { from: draft.check, to: asPytest });
+				draft.check = asPytest;
+			}
 			// A user who does not program confirms a plan by its gist; the exact use (names, commands, outputs) only comes
 			// from an example in their own words. Asked once per goal, before the first brief, unless they gave one already.
 			// Asked even after a done_when question: seen live, "Everything works exactly as it should." settled nothing.
@@ -873,6 +884,7 @@ export default function piMicro(pi: ExtensionAPI) {
 						type: "text",
 						text:
 							`Brief ${draft.by === "user" ? "confirmed by the user" : "recorded (no user to confirm: your assumptions stand)"}.` +
+							checkNote +
 							(draft.decisions?.length ? `\nDECIDED BY THE USER:\n${draft.decisions.map((d) => `- ${d}`).join("\n")}` : "") +
 							(r ? `\nCHECK now: ${r.ok ? "passing" : `FAILING (exit ${r.code})\n${r.tail}${diagnosis(ctx.cwd, r)}`}` : "") +
 							baseline +
@@ -1613,7 +1625,10 @@ export default function piMicro(pi: ExtensionAPI) {
 				gates.testBlocks++;
 				reason =
 					`[pi-micro gate] Not changed: ${code.join(", ")} is code, and this step has no failing test yet. ` +
-					"Write the test first, in a test file (tests/test_x.py, test_x.py, x.test.ts); the harness runs the check and opens code changes once it fails.";
+					"Write the test first, in a test file (tests/test_x.py, test_x.py, x.test.ts); the harness runs the check and opens code changes once it fails." +
+					(lastCheck?.ok && state.brief?.check
+						? ` The check \`${clip(state.brief.check, 140)}\` passes now; its last line: «${clip(lastCheck.tail.split("\n").pop() ?? "", 120)}». If your test fails when you run it, the check does not run it: call brief again with a check that does.`
+						: "");
 			}
 		}
 		if (reason) {
@@ -1724,8 +1739,8 @@ export default function piMicro(pi: ExtensionAPI) {
 					: "CHECK passing.";
 		} else {
 			let rolled = "";
-			// A failure the environment causes is not the code's: it neither counts toward nor triggers a rollback.
-			if (before === "build" && !environmental(ctx.cwd, r)) {
+			// A failure the environment or the check command causes is not the code's: it neither counts toward nor triggers a rollback.
+			if (before === "build" && !notTheCode(ctx.cwd, r)) {
 				redStreak++;
 				const sig = failureSignature(r.tail);
 				sameFail = sig === lastSig ? sameFail + 1 : 1;
