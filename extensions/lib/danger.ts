@@ -206,3 +206,21 @@ export function reasonProblem(reason: unknown): string | null {
 	if (r.split(/\s+/).length < 8) return "is too short: write at least one full sentence";
 	return null;
 }
+
+/**
+ * The command without heredoc bodies (data, not commands). The line that opens a heredoc is kept whole: in
+ * `cat <<EOF >> tests/t.py` the redirect after the marker is what writes the file (seen live, iceberg-4096: that form
+ * slipped past the "nothing can change yet" gate, `cat >> f <<EOF` did not). `<<<` here-strings are not heredocs.
+ */
+export function withoutHeredocBodies(cmd: string): string {
+	const lines = cmd.split("\n");
+	const out: string[] = [];
+	for (let i = 0; i < lines.length; i++) {
+		out.push(lines[i]);
+		for (const m of lines[i].matchAll(/(?<!<)<<(?!<)-?\s*(['"]?)(\w+)\1/g)) {
+			i++;
+			while (i < lines.length && lines[i].trim() !== m[2]) i++;
+		}
+	}
+	return out.join("\n");
+}

@@ -5,7 +5,7 @@
  * points are settled by short questions (replies are capped at REPLY_WORDS). Headless runs
  * have nobody to ask, so the brief records assumptions instead and stands unconfirmed.
  */
-import { simpleCommands } from "./danger.ts";
+import { simpleCommands, withoutHeredocBodies } from "./danger.ts";
 
 export interface Brief {
 	summary: string;
@@ -174,7 +174,7 @@ const GIT_READ = new Set(["status", "log", "diff", "show", "ls-files", "blame", 
 /** Does this shell command change files? (Before the brief only looking is allowed.) */
 export function writesFiles(cmd: string): boolean {
 	// A heredoc body is data, not redirections: keep only the command line before it.
-	for (const { raw, words: all } of simpleCommands(cmd.replace(/<<-?\s*(['"]?)(\w+)\1[\s\S]*?(?:\n\2\s*(?:\n|$)|$)/g, "<<HEREDOC\n"))) {
+	for (const { raw, words: all } of simpleCommands(withoutHeredocBodies(cmd))) {
 		const words = all.slice(all.findIndex((w) => !/^\w+=/.test(w)));
 		const name = (words[0] ?? "").replace(/^.*\//, "");
 		if (WRITERS.has(name)) return true;

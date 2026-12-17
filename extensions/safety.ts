@@ -15,6 +15,7 @@
  *   clone     the only network access: a git clone the user approves (lib/fetch.ts); headless
  *             runs only from hosts listed in PI_MICRO_CLONE_HOSTS.
  */
+import { repairArgs } from "./lib/args.ts";
 import { spawnSync } from "node:child_process";
 import { appendFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
@@ -244,6 +245,12 @@ export default function safety(pi: ExtensionAPI) {
 		const def = base[name] as unknown as Parameters<typeof pi.registerTool>[0];
 		pi.registerTool({
 			...def,
+			prepareArguments(raw: unknown) {
+				const { args, repaired } = repairArgs(raw);
+				if (repaired.length) log("args_repaired", { tool: name, keys: repaired });
+				const prepare = (def as { prepareArguments?: (a: unknown) => unknown }).prepareArguments;
+				return (prepare ? prepare(args) : args) as never;
+			},
 			description:
 				name === "bash"
 					? `${def.description} Runs in a sandbox: no network, only the project folder is writable, installs will fail. Default timeout ${BASH_TIMEOUT_S}s.`

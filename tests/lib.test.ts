@@ -8,6 +8,9 @@ import { agedCount, ageToolResults, appendToTail, applyCut, baseTokens, boundary
 import { loadConfig } from "../extensions/lib/config.ts";
 import { checkLine, checkTimeout, MAX_CHECK_MS, summarize } from "../extensions/lib/check.ts";
 import { filterTools, hasTestFiles, isTestPath, nativeToolCall, phaseLine, phaseOf, textToolCall, writeTargets } from "../extensions/lib/flow.ts";
+import { repairArgs } from "../extensions/lib/args.ts";
+import { withoutHeredocBodies } from "../extensions/lib/danger.ts";
+import { writesFiles } from "../extensions/lib/brief.ts";
 import { GateTracker } from "../extensions/lib/gates.ts";
 
 function planned() {
@@ -360,4 +363,22 @@ test("check timeout: 5x the slowest finished run, between 30 s and 120 s; no his
 	assert.equal(checkTimeout(900), 30_000, "a 1 s suite gets 30 s, not 4.5 s");
 	assert.equal(checkTimeout(6_900), 34_500, "seen live: suites of 5-7 s, hangs of 120 s");
 	assert.equal(checkTimeout(60_000), MAX_CHECK_MS);
+});
+
+test("args: glued tool arguments are split before validation (seen live: 329 reads read from line 1)", () => {
+	assert.deepEqual(repairArgs({ "limit=100,offset": 1570, path: "a.py" }).args, { path: "a.py", limit: 100, offset: 1570 });
+	assert.deepEqual(repairArgs({ "limit=100,path": "pkg/x.py" }).args, { limit: 100, path: "pkg/x.py" });
+	assert.deepEqual(repairArgs({ "offset: 20, limit": 30, path: "a.py" }).args, { path: "a.py", offset: 20, limit: 30 });
+	assert.deepEqual(repairArgs({ "limit=100,offset": 5, path: "a.py", offset: 9 }).args, { path: "a.py", offset: 9, limit: 100 }, "an explicit key wins");
+	const fine = { path: "a.py", offset: 3 };
+	assert.equal(repairArgs(fine).args, fine, "nothing glued: the same object");
+	assert.deepEqual(repairArgs({ command: "ls", "a b": 1 }).repaired, [], "a key with a space only is not a glued pair");
+});
+
+test("gates: a heredoc whose redirect follows the marker writes the file (seen live: iceberg-4096 wrote tests while nothing could change)", () => {
+	for (const c of ["cat <<EOF >> tests/t.py\ndef f():\n    pass\nEOF", "cat <<'EOF' > a.py\nx = 1\nEOF\necho done", "cat >> t.py <<EOF\nx\nEOF"]) assert.ok(writesFiles(c), c);
+	assert.deepEqual(writeTargets("cat <<EOF >> tests/t.py\nprint('> not a redirect')\nEOF"), ["tests/t.py"]);
+	assert.equal(writesFiles("python3 - <<EOF\nprint(1 > 0)\nEOF"), false, "a > inside the body is data");
+	assert.equal(writesFiles("grep -c x <<< 'a > b'"), false, "a here-string is not a heredoc");
+	assert.deepEqual(withoutHeredocBodies("cat <<A >> f\nbody\nA\nls"), "cat <<A >> f\nls");
 });

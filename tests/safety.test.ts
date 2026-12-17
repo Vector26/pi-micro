@@ -333,3 +333,16 @@ test("the harness never shows the model a file outside the workspace (absolute p
 	assert.equal(readFileSync(secret, "utf8"), "TOP-SECRET-KEY-MATERIAL\n", "the host file is untouched");
 	assert.ok(existsSync(join(cwd, "link.txt")) || true);
 });
+
+test("glued tool arguments: a read with `limit=N,offset` reads the asked lines, not the file head (seen live: 329 calls)", needsDocker, async (t) => {
+	const { session, faux, cwd, events } = await harness(t, { factories: [safety], env: { PI_MICRO_SNAPSHOT_DIR: mkdtempSync(join(tmpdir(), "pim-snap-")) } });
+	writeFileSync(join(cwd, "long.py"), Array.from({ length: 200 }, (_, i) => `line_${i + 1} = ${i + 1}`).join("\n"));
+	const views: string[] = [];
+	const step = (fn: () => unknown) => ((ctx: Context) => (views.push(seen(ctx)), fn())) as never;
+	faux.setResponses([step(() => call("read", { "limit=3,offset": 150, path: "long.py" })), step(() => say("ok"))]);
+	await session.prompt("Show me line 150 of long.py");
+	await session.agent.waitForIdle();
+	assert.match(views[1], /line_150 = 150\nline_151 = 151\nline_152 = 152/);
+	assert.doesNotMatch(views[1], /line_1 = 1\n/, "not the head of the file");
+	assert.ok(events().some((e) => e.event === "args_repaired" && e.tool === "read"));
+});

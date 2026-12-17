@@ -18,6 +18,7 @@ import { readdirSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { activePath, clip, leafItems, type MicroState, openItems } from "./agenda.ts";
 import type { CheckResult } from "./check.ts";
+import { withoutHeredocBodies } from "./danger.ts";
 
 export type Phase = "understand" | "plan" | "test" | "build" | "review" | "done";
 
@@ -178,7 +179,7 @@ export function isTestPath(p: string, check = ""): boolean {
 /** Files a shell command writes, as far as its text shows: redirects, tee, sed -i, cp/mv targets, touch. */
 export function writeTargets(cmd: string): string[] {
 	const out: string[] = [];
-	const body = cmd.replace(/<<-?\s*['"]?(\w+)['"]?[^\n]*\n[\s\S]*?\n\s*\1\s*(?:\n|$)/g, "\n");
+	const body = withoutHeredocBodies(cmd).replace(/(?<!<)<<(?!<)-?\s*['"]?\w+['"]?/g, " ");
 	for (const m of body.matchAll(/(?<![<0-9&])>>?\s*([^\s;&|<>]+)/g)) if (m[1] !== "/dev/null") out.push(m[1]);
 	for (const seg of body.split(/&&|\|\||;|\||\n/)) {
 		const all = seg.trim().split(/\s+/).filter(Boolean);
