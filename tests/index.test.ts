@@ -1,11 +1,11 @@
 /** The code index: graph lookups, BM25 ranking, incremental rebuilds, optional vectors, and its use in a session. */
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
-import { buildIndex, defsOf, embedChunks, enclosing, fileGraph, hitLine, indexPath, loadIndex, localize, makeLocal, noteParts, notesTodo, parseNotes, related, saveIndex, scipStale, searchIndex, stampOf, symbolsOf, usesOf, words } from "../extensions/lib/index.ts";
+import { buildIndex, defsOf, embedCacheFile, embedChunks, enclosing, fileGraph, hitLine, indexPath, loadIndex, localize, makeLocal, noteParts, notesTodo, parseNotes, related, saveIndex, scipStale, searchIndex, stampOf, symbolsOf, usesOf, words } from "../extensions/lib/index.ts";
 import { readScip, symbolName, symbolsNamed } from "../extensions/lib/scip.ts";
 import { call, harness, say, seen, until } from "./helpers.ts";
 
@@ -121,13 +121,30 @@ test("index: with an embeddings endpoint, vectors are cached by content and fuse
 	await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
 	t.after(() => server.close());
 	const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+	const env = { ...process.env, PI_MICRO_EMBED_CACHE: mkdtempSync(join(tmpdir(), "pim-emb-")) };
 	const ws = project();
 	const { index } = buildIndex(ws);
-	assert.ok(await embedChunks(ws, index, url, "m"));
+	assert.ok(await embedChunks(ws, index, url, "m", undefined, env));
 	assert.equal(Object.keys(index.vectors ?? {}).length, 9, "one per definition: 3 Java, 4 schema.py, helper, test_prune");
 	const before = calls;
-	assert.ok(await embedChunks(ws, index, url, "m"));
+	assert.ok(await embedChunks(ws, index, url, "m", undefined, env));
 	assert.equal(calls, before, "cached vectors are not fetched again");
+	// A crash cut the cache's last line short; another copy of the project, with one new function, comes next.
+	appendFileSync(embedCacheFile(url, "m", env), "0123456789abcdef\tAAAAAAA");
+	const copy = project();
+	writeFileSync(join(copy, "pkg/util.py"), "def helper(x):\n    return x\n\ndef extra():\n    return 1\n");
+	const stats = { cached: 0, fetched: 0 };
+	const second = buildIndex(copy).index;
+	assert.ok(await embedChunks(copy, second, url, "m", undefined, env, stats));
+	assert.deepEqual(stats, { cached: 9, fetched: 1 }, "the shared cache answers for the same code in another project");
+	const third = buildIndex(copy).index;
+	const afterCopy = calls;
+	assert.ok(await embedChunks(copy, third, url, "m", undefined, env));
+	assert.equal(calls, afterCopy, "the vector added after the cut-off line is read back");
+	assert.equal(Object.keys(third.vectors ?? {}).length, 10);
+	const saved = join(mkdtempSync(join(tmpdir(), "pim-ixd-")), "index.json");
+	saveIndex(saved, third, env);
+	assert.ok(!readFileSync(saved, "utf8").includes('"vectors"'), "vectors are kept in the shared cache, not in each index");
 	// "shorten text" shares no word with truncate_upper_bound: only the vector side can find it.
 	const hits = searchIndex(ws, index, "shorten text", 3, [1, 1]);
 	assert.equal(hits[0].name, "truncate_upper_bound");
@@ -346,4 +363,42 @@ test("index exact (SCIP): the call map builds itself in the background on a requ
 	assert.ok(saved?.scip?.stamps?.["pkg/schema.py"], "with the stamp of each file it read");
 	assert.deepEqual(usesOf(cwd, saved as never, "Schema.select", true), ["pkg/schema.py:11: return self.select(ids)"]);
 	assert.ok(!readFileSync(fake, "utf8").includes("rm "), "fixture sanity");
+});
+
+test("index (headless): the meaning search builds in the background; «where to look» uses it for a request that shares no word with the code", async (t) => {
+	const { createServer } = await import("node:http");
+	const inputs: string[] = [];
+	const server = createServer((req, res) => {
+		let body = "";
+		req.on("data", (c) => (body += c));
+		req.on("end", () => {
+			const input = JSON.parse(body).input as string[];
+			inputs.push(...input);
+			res.setHeader("content-type", "application/json");
+			res.end(JSON.stringify({ data: input.map((s, index) => ({ index, embedding: [/truncat|cut short/i.test(s) ? 1 : 0, 1] })) }));
+		});
+	});
+	await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+	t.after(() => server.close());
+	const cache = mkdtempSync(join(tmpdir(), "pim-emb-"));
+	const env = {
+		PI_MICRO_EMBED_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
+		PI_MICRO_EMBED_MODEL: "m",
+		PI_MICRO_EMBED_CACHE: cache,
+		PI_MICRO_EMBED_QUERY_PREFIX: "Query: ",
+		PI_MICRO_INDEX_DIR: mkdtempSync(join(tmpdir(), "pim-ixd-")),
+	};
+	const { session, faux, cwd, events } = await harness(t, { env });
+	mkdirSync(join(cwd, "pkg"));
+	writeFileSync(join(cwd, "pkg/schema.py"), PY);
+	writeFileSync(join(cwd, "pkg/util.py"), "def helper(x):\n    return x\n");
+	const views: string[] = [];
+	faux.setResponses([((ctx: Context) => (views.push(seen(ctx)), say("In truncate_upper_bound."))) as never]);
+	await session.prompt("Why do the statistics of long strings come out cut short?");
+	await session.agent.waitForIdle();
+	assert.match(views[0], /\[pi-micro index\] Code most related to the request[^\n]*function truncate_upper_bound/, "found by meaning on the first turn");
+	assert.ok(inputs.includes("Query: Why do the statistics of long strings come out cut short?"), "the request is embedded as a query");
+	const ev = events().find((e) => e.event === "index_vectors");
+	assert.ok(ev?.ok && ev.fetched === 5, `every chunk embedded once, in the background: ${JSON.stringify(ev)}`);
+	assert.equal(readFileSync(embedCacheFile(env.PI_MICRO_EMBED_URL, "m", { ...process.env, ...env }), "utf8").trim().split("\n").length, 5, "kept in the shared cache");
 });

@@ -41,6 +41,10 @@ CODE = STATE / "code"
 RUNS = STATE / "runs"
 SANDBOX = ROOT / "bin" / "pi-micro-sandbox"
 SEARCH_URL = os.environ.get("PI_MICRO_SEARCH_URL", "http://127.0.0.1:8098")
+# Dev's meaning search: an OpenAI-style embeddings endpoint (a CPU-only server, never the GPU's); empty = off.
+EMBED_URL = os.environ.get("BENCH_EMBED_URL", "")
+EMBED_MODEL = os.environ.get("BENCH_EMBED_MODEL", "qwen3-embedding-0.6b")
+EMBED_QUERY_PREFIX = "Instruct: Given a bug report about a code base, retrieve the code it is about\nQuery: "
 PROVIDER, MODEL = os.environ.get("BENCH_PROVIDER", "llama-gpu"), os.environ.get("BENCH_MODEL", "gemma-4-26b-a4b")
 RUN_TIMEOUT_S = int(os.environ.get("BENCH_RUN_TIMEOUT", 2400))
 TEST_TIMEOUT_S = 900
@@ -303,8 +307,16 @@ def agent(variant, code, prompt, run_dir, ws, meta):
                 "--provider", PROVIDER, "--model", MODEL, "--thinking", "low", "-p", prompt], env
     # The code index (dev builds an exact call map, about 26 MB for pyiceberg) stays with the run, not in the shared folder.
     env |= {"PI_MICRO_AGENT_DIR": str(agent_dir), "PI_MICRO_PROVIDER": PROVIDER, "PI_MICRO_MODEL": MODEL, "PI_MICRO_INDEX_DIR": str(run_dir / "index")}
-    if variant == "dev":
+    for k in ("PI_MICRO_EMBED_URL", "PI_MICRO_EMBED_MODEL", "PI_MICRO_EMBED_CACHE", "PI_MICRO_EMBED_QUERY_PREFIX", "PI_MICRO_SCIP"):
+        env.pop(k, None)
+    if variant in ("dev", "devnoidx"):
         env |= {"PI_MICRO_WEB": "1", "PI_MICRO_SEARCH_URL": SEARCH_URL, "PI_MICRO_WEB_DENY": ",".join(meta["deny"])}
+    if variant == "dev" and EMBED_URL:
+        # Vectors are kept by content in one shared cache: a version of the code is embedded once, not once per run.
+        env |= {"PI_MICRO_EMBED_URL": EMBED_URL, "PI_MICRO_EMBED_MODEL": EMBED_MODEL, "PI_MICRO_EMBED_CACHE": str(STATE / "embed-cache"),
+                "PI_MICRO_EMBED_QUERY_PREFIX": EMBED_QUERY_PREFIX}
+    if variant == "devnoidx":
+        env["PI_MICRO_SCIP"] = "0"  # dev's own code without the call map and the meaning search: does the index save time?
     return [str(code / "bin/pi-micro"), "-p", prompt], env
 
 
@@ -462,8 +474,8 @@ def append_result(run_root, result):
         os.fsync(f.fileno())
 
 
-def wait_for_infra():
-    """The model server and Docker must be up before a run: a run against a dead server measures nothing."""
+def wait_for_infra(variant=""):
+    """The model server and Docker (and for dev the embeddings server) must be up: a run against a dead server measures nothing."""
     import urllib.request
     base = os.environ.get("BENCH_HEALTH_URL", "http://127.0.0.1:8081/health")
     while True:
@@ -472,9 +484,15 @@ def wait_for_infra():
         except (OSError, ValueError):
             ok = False
         docker = subprocess.run(["docker", "info"], capture_output=True).returncode == 0
-        if ok and docker:
+        emb = True
+        if variant == "dev" and EMBED_URL:
+            try:
+                emb = json.loads(urllib.request.urlopen(EMBED_URL.rsplit("/v1", 1)[0] + "/health", timeout=10).read()).get("status") == "ok"
+            except (OSError, ValueError):
+                emb = False
+        if ok and docker and emb:
             return
-        print(f"[{time.strftime('%H:%M:%S')}] waiting for the model server ({'up' if ok else 'down'}) and docker ({'up' if docker else 'down'}) ...", flush=True)
+        print(f"[{time.strftime('%H:%M:%S')}] waiting for the model server ({'up' if ok else 'down'}) and docker ({'up' if docker else 'down'}){'' if emb else ' and the embeddings server (down)'} ...", flush=True)
         time.sleep(60)
 
 
@@ -505,7 +523,8 @@ def run(args):
         main_code, main_sha = snapshot_code(Path.home() / "fortress/pi-micro", "main")
         dev_code, dev_sha = snapshot_code(Path.home() / "fortress/pi-micro-dev", "dev")
         plan = {"tasks": args.tasks.split(",") if args.tasks else [t["id"] for t in load_tasks()], "variants": args.variants.split(","), "reps": args.reps,
-                "code": {"plain": str(main_code), "main": str(main_code), "dev": str(dev_code)}, "shas": {"main": main_sha, "dev": dev_sha},
+                "code": {"plain": str(main_code), "main": str(main_code), "dev": str(dev_code), "devnoidx": str(dev_code)},
+                "shas": {"main": main_sha, "dev": dev_sha}, "embed": EMBED_MODEL if EMBED_URL else None,
                 "model": f"{PROVIDER}/{MODEL}", "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
         write_json(plan_file, plan)
     tasks = {t["id"]: t for t in load_tasks(plan["tasks"])}
@@ -522,7 +541,7 @@ def run(args):
     todo = [o for o in order if f"{o[0]}__{o[1]}__r{o[2]}" not in done]
     print(f"{len(order) - len(todo)}/{len(order)} runs done; {len(todo)} to go", flush=True)
     for i, (tid, v, rep) in enumerate(todo, 1):
-        wait_for_infra()
+        wait_for_infra(v)
         print(f"[{time.strftime('%H:%M:%S')}] ({i}/{len(todo)}) {tid} {v} r{rep} ...", flush=True)
         r = one_run(tasks[tid], metas[tid], v, rep, Path(plan["code"][v]), run_root)
         append_result(run_root, r)

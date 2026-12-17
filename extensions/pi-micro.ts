@@ -289,7 +289,7 @@ export default function piMicro(pi: ExtensionAPI) {
 	let codeIndex: CodeIndex | undefined;
 	let indexFile = "";
 	let indexStale = true;
-	let localized = { goal: "", line: "" };
+	let localized = { goal: "", line: "", vectors: false };
 	/** File text before an edit, by tool call id, for the syntax gate's undo. */
 	const preEdit = new Map<string, string>();
 	/** The checkpoint taken with the brief: the finish audit reads the change since then. */
@@ -1000,7 +1000,7 @@ export default function piMicro(pi: ExtensionAPI) {
 			const n = hits ? hits.split("\n").length : 0;
 			if (on("index")) {
 				const idx = await currentIndex(ctx.cwd, signal);
-				const ranked = searchIndex(ctx.cwd, idx, `${question} ${terms.join(" ")}`, 6).map((h) => hitLine(h, idx));
+				const ranked = searchIndex(ctx.cwd, idx, `${question} ${terms.join(" ")}`, 6, idx.vectors ? await queryVector(question, signal) : undefined).map((h) => hitLine(h, idx));
 				if (ranked.length) hits = `${hits}${hits ? "\n" : ""}CODE INDEX (most related definitions, file:start-end):\n${ranked.join("\n")}`;
 			}
 			if (!hits) return { content: [{ type: "text", text: `No hits for ${terms.join(", ")}. Search for other names (read a likely file, or ls).` }], details: { hits: 0 } };
@@ -1023,13 +1023,14 @@ export default function piMicro(pi: ExtensionAPI) {
 	let webAllowed: boolean | undefined; // UI: the user's answer, asked once per session
 
 	/** The project's code index, current with the workspace (only changed files are re-read). */
-	async function currentIndex(cwd: string, signal?: AbortSignal): Promise<CodeIndex> {
+	async function currentIndex(cwd: string, _signal?: AbortSignal): Promise<CodeIndex> {
 		if (codeIndex && !indexStale) return codeIndex;
 		const r = buildIndex(cwd, codeIndex ?? loadIndex(indexFile));
 		codeIndex = r.index;
 		indexStale = false;
-		const embedded = cfg.embedUrl ? await embedChunks(cwd, codeIndex, cfg.embedUrl, cfg.embedModel, signal) : false;
-		if (r.changed || embedded) {
+		// Vectors for changed code come in the background: no lookup waits for them.
+		if (r.changed) autoVectors(cwd);
+		if (r.changed) {
 			try {
 				saveIndex(indexFile, codeIndex);
 			} catch {
@@ -1046,20 +1047,20 @@ export default function piMicro(pi: ExtensionAPI) {
 	 * The raw indexer output goes to a temporary folder; the result is saved with the rest of the index, signed.
 	 */
 	let scipJob: Promise<void> | undefined;
-	const scipStop = new AbortController();
+	const indexStop = new AbortController();
 	function autoScip(cwd: string): void {
 		if (scipJob || !on("index") || process.env.PI_MICRO_SCIP === "0") return;
 		scipJob = (async () => {
 			const t0 = Date.now();
-			const idx = await currentIndex(cwd, scipStop.signal);
+			const idx = await currentIndex(cwd, indexStop.signal);
 			const files = Object.keys(idx.files);
 			if (idx.scip && scipStale(idx).length <= files.length / 10) return;
 			const stamps = Object.fromEntries(Object.entries(idx.files).map(([f, e]) => [f, stampOf(e)]));
 			const out = mkdtempSync(join(tmpdir(), "pim-scip-"));
 			try {
-				const r = await runScip(cwd, files, out, scipStop.signal, process.env, 10 * 60_000, true);
-				if (r.data && !scipStop.signal.aborted) {
-					codeIndex = { ...(await currentIndex(cwd, scipStop.signal)), scip: { ...r.data, stamps } };
+				const r = await runScip(cwd, files, out, indexStop.signal, process.env, 10 * 60_000, true);
+				if (r.data && !indexStop.signal.aborted) {
+					codeIndex = { ...(await currentIndex(cwd, indexStop.signal)), scip: { ...r.data, stamps } };
 					try {
 						saveIndex(indexFile, codeIndex);
 					} catch {
@@ -1073,15 +1074,62 @@ export default function piMicro(pi: ExtensionAPI) {
 		})().catch((e) => log("index_scip_failed", { error: String(e).slice(0, 200) }));
 	}
 
+	/**
+	 * Meaning search (PI_MICRO_EMBED_URL): every chunk gets a vector in the background, from the shared cache or the
+	 * endpoint; search and "where to look" use the vectors once they are there, the words until then. A pass started while
+	 * one runs is queued (an edit changed the code); after a failure there is no new pass for a minute.
+	 */
+	let vecJob: Promise<void> | undefined;
+	let vecAgain = false;
+	let vecFailedAt = 0;
+	function autoVectors(cwd: string): Promise<void> | undefined {
+		if (!cfg.embedUrl || !on("index") || Date.now() - vecFailedAt < 60_000) return vecJob;
+		if (vecJob) {
+			vecAgain = true;
+			return vecJob;
+		}
+		// Started after the assignment: the pass's own index rebuild must see it running, not start a second one.
+		vecJob = Promise.resolve()
+			.then(async () => {
+			do {
+				vecAgain = false;
+				const t0 = Date.now();
+				const idx = await currentIndex(cwd, indexStop.signal);
+				const stats = { cached: 0, fetched: 0 };
+				const ok = await embedChunks(cwd, idx, cfg.embedUrl, cfg.embedModel, indexStop.signal, process.env, stats);
+				// The index may have been rebuilt meanwhile (an edit): the new one keeps these vectors.
+				if (codeIndex && codeIndex !== idx && idx.vectors) codeIndex.vectors = { ...idx.vectors, ...(codeIndex.vectors ?? {}) };
+				if (!ok || stats.cached || stats.fetched) log("index_vectors", { ok, ms: Date.now() - t0, vectors: Object.keys(idx.vectors ?? {}).length, ...stats });
+				if (!ok) {
+					vecFailedAt = Date.now();
+					break;
+				}
+			} while (vecAgain && !indexStop.signal.aborted);
+			})
+			.catch((e) => log("index_vectors_failed", { error: String(e).slice(0, 200) }))
+			.finally(() => {
+				vecJob = undefined;
+			});
+		return vecJob;
+	}
+
 	pi.on("session_shutdown", async () => {
-		scipStop.abort();
+		indexStop.abort();
 	});
 
+	const queryVectors = new Map<string, number[]>();
+	let queryFailedAt = 0;
+	/** A search text's vector (cached; at most 10 s; none for a minute after a failure). */
 	async function queryVector(text: string, signal?: AbortSignal): Promise<number[] | undefined> {
-		if (!cfg.embedUrl) return undefined;
+		if (!cfg.embedUrl || Date.now() - queryFailedAt < 60_000) return undefined;
+		const q = `${cfg.embedQueryPrefix}${text}`.slice(0, 4000);
+		if (queryVectors.has(q)) return queryVectors.get(q);
 		try {
-			return (await embed(cfg.embedUrl, cfg.embedModel, [text], signal))[0];
+			const v = (await embed(cfg.embedUrl, cfg.embedModel, [q], AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])])))[0];
+			if (v?.length) queryVectors.set(q, v);
+			return v;
 		} catch {
+			queryFailedAt = Date.now();
 			return undefined;
 		}
 	}
@@ -1106,7 +1154,7 @@ export default function piMicro(pi: ExtensionAPI) {
 			if (params.op === "search") {
 				const q = String(params.query ?? name).trim();
 				if (!q) throw new Error("[pi-micro] lookup op=search needs query=<words>");
-				lines = searchIndex(ctx.cwd, index, q, 10, await queryVector(q, signal)).map((h) => hitLine(h, index));
+				lines = searchIndex(ctx.cwd, index, q, 10, index.vectors ? await queryVector(q, signal) : undefined).map((h) => hitLine(h, index));
 			} else if (params.op === "related") {
 				const target = name.replace(/^\.\//, "");
 				if (!/^[\w$.\/-]+$/.test(target)) throw new Error("[pi-micro] lookup op=related needs name=<file path or symbol>");
@@ -1472,12 +1520,19 @@ export default function piMicro(pi: ExtensionAPI) {
 		// Where the request most likely lives, measured once per goal: a weak model starts reading there.
 		if (on("index") && (now === "understand" || now === "plan")) {
 			autoScip(ctx.cwd);
-			if (localized.goal !== state.goal) {
-				try {
-					localized = { goal: state.goal, line: localize(ctx.cwd, await currentIndex(ctx.cwd), state.goal) };
-				} catch {
-					localized = { goal: state.goal, line: "" };
+			// With meaning search, a new goal waits up to 3 s for the vectors (from the cache they take about a second);
+			// measured without them, "where to look" is measured again once they are there.
+			const job = cfg.embedUrl && !localized.vectors ? autoVectors(ctx.cwd) : undefined;
+			if (job && localized.goal !== state.goal) await Promise.race([job, new Promise((r) => setTimeout(r, 3000).unref())]);
+			try {
+				const idx = await currentIndex(ctx.cwd);
+				const withVectors = Object.keys(idx.vectors ?? {}).length > 0;
+				if (localized.goal !== state.goal || (withVectors && !localized.vectors)) {
+					const qv = withVectors ? await queryVector(state.goal) : undefined;
+					localized = { goal: state.goal, vectors: !!qv, line: localize(ctx.cwd, idx, state.goal, 5, qv) };
 				}
+			} catch {
+				localized = { goal: state.goal, vectors: false, line: "" };
 			}
 			if (localized.line) parts.push(localized.line);
 		}

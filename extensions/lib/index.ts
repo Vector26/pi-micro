@@ -5,8 +5,9 @@
  *           makes and the modules it imports: def / refs / callers / tests-that-touch-it are lookups, not reasoning
  *   lexical BM25 over every definition's text, identifiers split (camelCase, snake_case): "where is the null check
  *           for map values" ranks MultilineRecursiveToStringStyle.appendDetail first, deterministically
- *   vectors optional (PI_MICRO_EMBED_URL, an OpenAI-style /v1/embeddings endpoint): chunk embeddings cached by
- *           content hash, fused with BM25 by reciprocal rank
+ *   vectors optional (PI_MICRO_EMBED_URL, an OpenAI-style /v1/embeddings endpoint): chunk embeddings built in the
+ *           background, kept by content hash in one cache shared by every project and session (PI_MICRO_EMBED_CACHE),
+ *           fused with BM25 by reciprocal rank
  *   notes   /index: the model writes what each file and definition does (plain words, by content hash), so a bug
  *           report's words find code whose names differ; searched with the code and shown next to each hit
  *   exact   /index: SCIP indexers (lib/scip.ts) resolve every use to its definition: refs and callers become facts
@@ -16,9 +17,9 @@
  * Fails open: an unreadable file is skipped, a failed embedding call means BM25 only.
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { extname, join } from "node:path";
+import { dirname, extname, join } from "node:path";
 import { isCodePath, isTestPath } from "./flow.ts";
 import { type ScipData, symbolsNamed } from "./scip.ts";
 
@@ -252,7 +253,8 @@ export function loadIndex(file: string, env: NodeJS.ProcessEnv = process.env): C
 /** Saves signed: the first line is the HMAC of the rest. Written to a temporary file and renamed (never half-written). */
 export function saveIndex(file: string, index: CodeIndex, env: NodeJS.ProcessEnv = process.env): void {
 	mkdirSync(join(file, ".."), { recursive: true });
-	const body = JSON.stringify(index);
+	// Vectors live in the shared embeddings cache (embedCacheFile), not in each project's index.
+	const body = JSON.stringify({ ...index, vectors: undefined });
 	writeFileSync(`${file}.tmp`, `${sign(body, env)}\n${body}`);
 	renameSync(`${file}.tmp`, file);
 }
@@ -378,25 +380,89 @@ export function chunkHash(text: string): string {
 	return createHash("sha1").update(text).digest("hex").slice(0, 16);
 }
 
-/** Embeds the chunks that have no cached vector (OpenAI-style endpoint). Fails open: returns false. */
-export async function embedChunks(ws: string, index: CodeIndex, url: string, model: string, signal?: AbortSignal): Promise<boolean> {
-	const texts = corpus(ws, index).texts.map((t) => t.slice(0, 2000));
-	const vectors = index.vectors ?? {};
-	const missing = [...new Set(texts.filter((t) => !vectors[chunkHash(t)]))];
+/** The shared vector cache for one endpoint and model: every project and session reads and adds to it. */
+export function embedCacheFile(url: string, model: string, env: NodeJS.ProcessEnv = process.env): string {
+	const dir = env.PI_MICRO_EMBED_CACHE || join(homedir(), ".local/state/pi-micro/embeddings");
+	return join(dir, `${createHash("sha1").update(`${url}\n${model}`).digest("hex").slice(0, 16)}.vec`);
+}
+
+/**
+ * The cached vectors among `want`. Lines are `hash<TAB>float32 base64`; a line cut off mid-write (a crash) is skipped,
+ * and so is any vector whose size is not the common one.
+ */
+function readVectors(file: string, want: Set<string>): Map<string, number[]> {
+	const found = new Map<string, number[]>();
+	let text: string;
 	try {
-		for (let i = 0; i < missing.length; i += 32) {
-			const batch = missing.slice(i, i + 32);
-			const got = await embed(url, model, batch, signal);
-			batch.forEach((t, j) => {
-				if (got[j]) vectors[chunkHash(t)] = got[j];
-			});
-		}
-		const live = new Set(texts.map(chunkHash));
-		index.vectors = Object.fromEntries(Object.entries(vectors).filter(([h]) => live.has(h)));
-		return true;
+		text = readFileSync(file, "utf8");
 	} catch {
-		return false;
+		return found;
 	}
+	const sizes = new Map<number, number>();
+	for (const line of text.split("\n")) {
+		if (line.charCodeAt(16) !== 9 || !want.has(line.slice(0, 16))) continue;
+		const b64 = line.slice(17);
+		if (!b64 || b64.length % 4) continue;
+		const bytes = new Uint8Array(Buffer.from(b64, "base64"));
+		if (!bytes.length || bytes.length % 4) continue;
+		const v = Array.from(new Float32Array(bytes.buffer));
+		found.set(line.slice(0, 16), v);
+		sizes.set(v.length, (sizes.get(v.length) ?? 0) + 1);
+	}
+	const size = [...sizes.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+	for (const [h, v] of found) if (v.length !== size) found.delete(h);
+	return found;
+}
+
+/**
+ * Gives every chunk a vector: from the index, else the shared cache, else the endpoint (OpenAI-style), in batches, each
+ * batch added to the cache as it arrives (a cut-off build keeps what it did). Fails open: returns false.
+ */
+export async function embedChunks(
+	ws: string,
+	index: CodeIndex,
+	url: string,
+	model: string,
+	signal?: AbortSignal,
+	env: NodeJS.ProcessEnv = process.env,
+	stats: { cached: number; fetched: number } = { cached: 0, fetched: 0 },
+): Promise<boolean> {
+	const texts = corpus(ws, index).texts.map((t) => t.slice(0, 2000));
+	const hashes = texts.map(chunkHash);
+	const vectors = index.vectors ?? {};
+	const file = embedCacheFile(url, model, env);
+	const want = new Set(hashes.filter((h) => !vectors[h]));
+	if (want.size) {
+		for (const [h, v] of readVectors(file, want)) vectors[h] = v;
+		stats.cached += want.size - hashes.filter((h, i) => hashes.indexOf(h) === i && !vectors[h]).length;
+	}
+	const missing = [...new Map(texts.map((t, i) => [hashes[i], t])).entries()].filter(([h]) => !vectors[h]);
+	let ok = true;
+	try {
+		for (let i = 0; i < missing.length; i += 16) {
+			const batch = missing.slice(i, i + 16);
+			const got = await embed(url, model, batch.map(([, t]) => t), signal);
+			const lines: string[] = [];
+			batch.forEach(([h], j) => {
+				if (!got[j]?.length) return;
+				vectors[h] = got[j];
+				stats.fetched++;
+				lines.push(`${h}\t${Buffer.from(Float32Array.from(got[j]).buffer).toString("base64")}`);
+			});
+			try {
+				mkdirSync(dirname(file), { recursive: true });
+				// Each batch starts on a new line: a line cut off by a crash never runs into the next one.
+				appendFileSync(file, `\n${lines.join("\n")}`);
+			} catch {
+				/* the cache is best effort */
+			}
+		}
+	} catch {
+		ok = false;
+	}
+	const live = new Set(hashes);
+	index.vectors = Object.fromEntries(Object.entries(vectors).filter(([h]) => live.has(h)));
+	return ok;
 }
 
 export async function embed(url: string, model: string, input: string[], signal?: AbortSignal): Promise<number[][]> {
@@ -404,7 +470,7 @@ export async function embed(url: string, model: string, input: string[], signal?
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({ model, input }),
-		signal: signal ?? AbortSignal.timeout(60_000),
+		signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(60_000),
 	});
 	if (!res.ok) throw new Error(`embeddings: HTTP ${res.status}`);
 	const data = (await res.json()) as { data?: { embedding: number[]; index?: number }[] };
@@ -481,9 +547,9 @@ export function hitLine(h: Hit, index?: CodeIndex): string {
 }
 
 /** The request's most related code and tests, for the UNDERSTAND/PLAN pin (tests listed apart: they would crowd out the code). */
-export function localize(ws: string, index: CodeIndex, request: string, k = 5): string {
-	const code = searchIndex(ws, index, request, k, undefined, "code");
-	const tests = searchIndex(ws, index, request, 3, undefined, "tests");
+export function localize(ws: string, index: CodeIndex, request: string, k = 5, queryVector?: number[]): string {
+	const code = searchIndex(ws, index, request, k, queryVector, "code");
+	const tests = searchIndex(ws, index, request, 3, queryVector, "tests");
 	if (!code.length && !tests.length) return "";
 	return (
 		`[pi-micro index] Code most related to the request (the harness's code index${index.notes ? "; notes in brackets are AI-written, check them in the code" : ""}; read before deciding): ${code.map((h) => hitLine(h, index)).join(" | ") || "none"}` +

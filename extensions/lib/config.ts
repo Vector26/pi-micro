@@ -34,6 +34,8 @@ export interface MicroConfig {
 	/** OpenAI-style embeddings endpoint for the code index ("" = BM25 and the graph only), and its model. */
 	embedUrl: string;
 	embedModel: string;
+	/** Put before a search text that is embedded (some models want an instruction on queries, e.g. Qwen3-Embedding). */
+	embedQueryPrefix: string;
 }
 
 function num(env: NodeJS.ProcessEnv, key: string, fallback: number): number {
@@ -62,5 +64,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): MicroConfig {
 		webDeny: (env.PI_MICRO_WEB_DENY ?? "").split(",").map((s) => s.trim()).filter(Boolean),
 		embedUrl: env.PI_MICRO_EMBED_URL ?? "",
 		embedModel: env.PI_MICRO_EMBED_MODEL ?? "embed",
+		embedQueryPrefix: env.PI_MICRO_EMBED_QUERY_PREFIX ?? "",
 	};
 }
