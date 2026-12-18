@@ -37,7 +37,7 @@ function etcJava(): string[] {
 }
 
 /** The docker argv for one sandboxed command. Pure: everything is decided here, testable. */
-export function dockerArgs(spec: SandboxSpec, name: string, cwd: string, argv: string[], interactive: boolean, network = false): string[] {
+export function dockerArgs(spec: SandboxSpec, name: string, cwd: string, argv: string[], interactive: boolean, network = false, markers: string[] = []): string[] {
 	const { uid, gid } = userInfo();
 	const pyUser = join(homedir(), ".local/lib/python3.12/site-packages");
 	const mounts: string[] = ["--mount", "type=bind,src=/usr,dst=/usr,readonly"];
@@ -62,8 +62,55 @@ export function dockerArgs(spec: SandboxSpec, name: string, cwd: string, argv: s
 		"-e", "HOME=/tmp", "-e", "PATH=/usr/local/bin:/usr/bin:/bin", "-e", "LANG=C.UTF-8",
 		"-e", "PYTHONPATH=/opt/pyuser", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "TERM=dumb",
 		"-e", "GIT_AUTHOR_NAME=pi-micro", "-e", "GIT_AUTHOR_EMAIL=pi-micro@sandbox", "-e", "GIT_COMMITTER_NAME=pi-micro", "-e", "GIT_COMMITTER_EMAIL=pi-micro@sandbox",
+		// Every pytest run leaves out the tests the project marks as needing an outside service (an explicit -m still wins).
+		...(markers.length ? ["-e", `PYTEST_ADDOPTS=-m "not (${markers.join(" or ")})"`] : []),
 		IMAGE, ...argv,
 	];
+}
+
+const NEEDS_SERVICE = /\b(?:requir\w*|needs?)\b[^.]*?\b(?:access|network|internet|connection|credentials|servers?|services?|cluster|database|cloud|storage|docker)\b|\bintegration\b/i;
+const SERVICE_NAME = /^(?:integration\w*|e2e|network|internet|online)$/i;
+
+/**
+ * pytest markers the project declares for tests that need an outside service: cloud storage, a cluster, a database.
+ * The sandbox has no network, so those tests can only fail, or wait forever (pyiceberg's gcs tests retry a storage
+ * server for good: one hung every run of tests/io/test_pyarrow.py). Read from the workspace's pytest config.
+ */
+export function serviceMarkers(workspace: string): string[] {
+	const found = new Set<string>();
+	for (const f of ["pyproject.toml", "pytest.ini", "tox.ini", "setup.cfg"]) {
+		let text: string;
+		try {
+			text = readFileSync(join(workspace, f), "utf8");
+		} catch {
+			continue;
+		}
+		for (const [name, about] of declaredMarkers(text)) if (SERVICE_NAME.test(name) || NEEDS_SERVICE.test(about)) found.add(name);
+	}
+	return [...found];
+}
+
+/** [name, description] of each marker a pytest config declares: TOML `markers = ["name: about", ...]`, or INI `markers =` with one per indented line. */
+function declaredMarkers(text: string): [string, string][] {
+	const out: [string, string][] = [];
+	const add = (item: string) => {
+		const m = /^\s*([A-Za-z_]\w*)\s*(?:\([^)]*\))?\s*:\s*(.*)$/.exec(item);
+		if (m) out.push([m[1], m[2].trim()]);
+	};
+	const lines = text.split("\n");
+	for (let i = 0; i < lines.length; i++) {
+		const m = /^\s*markers\s*=\s*(.*)$/.exec(lines[i]);
+		if (!m) continue;
+		let value = m[1];
+		if (value.startsWith("[")) {
+			while (!/\]\s*(?:#.*)?$/.test(value) && i + 1 < lines.length) value += `\n${lines[++i]}`;
+			for (const q of value.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g)) add(q[1] ?? q[2]);
+		} else {
+			add(value);
+			while (i + 1 < lines.length && /^[ \t]+\S/.test(lines[i + 1])) add(lines[++i]);
+		}
+	}
+	return out;
 }
 
 /** Inside the workspace (or one of the read-only mounts) — the only paths the model can address. */
@@ -166,7 +213,7 @@ export function runInSandbox(
 	ensureImage();
 	const cwd = opts.cwd && insideSandbox(spec, opts.cwd) ? opts.cwd : spec.workspace;
 	const name = `pi-micro-${process.pid}-${Date.now().toString(36)}-${++seq}`;
-	const child = spawn("docker", dockerArgs(spec, name, cwd, argv, opts.stdin !== undefined, opts.network), { stdio: ["pipe", "pipe", "pipe"] });
+	const child = spawn("docker", dockerArgs(spec, name, cwd, argv, opts.stdin !== undefined, opts.network, serviceMarkers(spec.workspace)), { stdio: ["pipe", "pipe", "pipe"] });
 	const out: Buffer[] = [];
 	let err = "";
 	let killed = false;
@@ -202,6 +249,13 @@ async function must(spec: SandboxSpec, argv: string[], stdin?: string): Promise<
 	return r.stdout;
 }
 
+/** Seconds a command may run: the model's own timeout, else 10 minutes, so a test that waits forever cannot eat the session. */
+export function bashLimit(timeout?: number): number {
+	return timeout && timeout > 0 ? timeout : 600;
+}
+
+const toldMarkers = new Set<string>();
+
 /** pi tool operations that execute inside the sandbox. */
 export function sandboxOps(spec: SandboxSpec) {
 	return {
@@ -223,12 +277,18 @@ export function sandboxOps(spec: SandboxSpec) {
 		},
 		bash: {
 			exec: async (command: string, cwd: string, o: { onData: (d: Buffer) => void; signal?: AbortSignal; timeout?: number }) => {
-				const r = await runInSandbox(spec, ["bash", "-c", command], {
-					cwd,
-					signal: o.signal,
-					timeoutMs: o.timeout ? o.timeout * 1000 : undefined,
-					onData: o.onData,
-				});
+				const limit = bashLimit(o.timeout);
+				const r = await runInSandbox(spec, ["bash", "-c", command], { cwd, signal: o.signal, timeoutMs: limit * 1000, onData: o.onData });
+				const markers = /\bpy\.?test\b/.test(command) ? serviceMarkers(spec.workspace) : [];
+				if (markers.length && !toldMarkers.has(spec.workspace)) {
+					toldMarkers.add(spec.workspace);
+					o.onData(Buffer.from(`\n[pi-micro] Tests marked ${markers.join(", ")} need outside services, and this machine has no network: every test run here leaves them out (pytest counts them as deselected).\n`));
+				}
+				if (r.code === null && !o.signal?.aborted) {
+					// pi says "Command timed out" only for this error: a bare null exit code reads as success, partial output and all.
+					o.onData(Buffer.from(`\n[pi-micro] No end after ${limit} s: something waits forever (a server or cloud service that never answers, a blocking read, an endless loop), or the run is very large. Run fewer tests at once (one file, or -k NAME); with pytest, -o faulthandler_timeout=60 shows where it is stuck. Give a longer timeout only if it is merely slow.\n`));
+					throw new Error(`timeout:${limit}`);
+				}
 				return { exitCode: r.code };
 			},
 		},

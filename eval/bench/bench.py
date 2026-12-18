@@ -48,6 +48,10 @@ EMBED_QUERY_PREFIX = "Instruct: Given a bug report about a code base, retrieve t
 PROVIDER, MODEL = os.environ.get("BENCH_PROVIDER", "llama-gpu"), os.environ.get("BENCH_MODEL", "gemma-4-26b-a4b")
 RUN_TIMEOUT_S = int(os.environ.get("BENCH_RUN_TIMEOUT", 2400))
 TEST_TIMEOUT_S = 900
+# Tests the project marks as needing a service (cloud storage, Spark): offline they wait forever (pyiceberg's
+# test_getting_length_of_file_gcs hung every validation of a task with tests/io/test_pyarrow.py for 15 min, so those
+# tasks came out "not valid"). `-o addopts=` drops the project's own options, so the markers are left out here.
+NO_SERVICES = "not (s3 or adls or gcs or integration or benchmark or notebook)"
 ENV_DIRS = [".venv", ".m2repo", ".maven", ".jdk"]
 # Commons builds need Maven >= 3.9 (the system has 3.8): a checksum-verified Apache Maven, copied into the workspace.
 MAVEN_DIST = STATE / "tools" / "apache-maven-3.9.11"
@@ -208,7 +212,7 @@ def run_tests(lang, wd, test_files, timeout=TEST_TIMEOUT_S):
     """Runs the given test files in the sandbox. Returns {test id: passed} (empty when nothing ran) and the output tail."""
     if lang == "python":
         junit = wd / "_bench_junit.xml"
-        cmd = f"{PY_TEST} -o addopts= --junitxml=_bench_junit.xml {' '.join(test_files)}"
+        cmd = f"{PY_TEST} -o addopts= -m '{NO_SERVICES}' --junitxml=_bench_junit.xml {' '.join(test_files)}"
         reports = [junit]
     else:
         classes = ",".join(Path(f).stem for f in test_files)

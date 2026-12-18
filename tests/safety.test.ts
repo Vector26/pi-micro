@@ -9,11 +9,12 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
+import { createBashToolDefinition } from "@mariozechner/pi-coding-agent";
 import piMicro from "../extensions/pi-micro.ts";
 import { sandboxRunner, summarize } from "../extensions/lib/check.ts";
 import safety from "../extensions/safety.ts";
 import { classifyBash, classifyEdit, classifyRewrite, confirmPhrase, type FsInfo, impactScript, reasonProblem } from "../extensions/lib/danger.ts";
-import { dockerArgs, gitTraps, runInSandbox, workspaceProblem } from "../extensions/lib/sandbox.ts";
+import { bashLimit, dockerArgs, gitTraps, runInSandbox, sandboxOps, serviceMarkers, workspaceProblem } from "../extensions/lib/sandbox.ts";
 import { call, fakeUI, harness, say, seen } from "./helpers.ts";
 
 const DOCKER = spawnSync("docker", ["info"], { stdio: "ignore" }).status === 0;
@@ -150,6 +151,62 @@ test("sandbox: timeout kills the container, git config stays read-only", needsDo
 	const w = await runInSandbox({ workspace: ws, readOnly: [] }, ["bash", "-c", "git config core.fsmonitor 'touch /tmp/x' 2>&1; echo '#!/bin/sh' > .git/hooks/post-checkout 2>&1; echo rc=$?"]);
 	assert.match(w.stdout.toString(), /rc=1/);
 	assert.deepEqual(gitTraps(ws), before, "the model could not plant a hook or an fsmonitor");
+});
+
+test("sandbox: the markers a project declares for tests needing an outside service", () => {
+	const ws = mkdtempSync(join(tmpdir(), "pim-ws-"));
+	writeFileSync(
+		join(ws, "pyproject.toml"),
+		[
+			"[tool.pytest.ini_options]",
+			'testpaths = ["tests"]',
+			"markers = [",
+			'  "unit: marks a test as a unit test",',
+			'  "s3: marks a test as requiring access to s3 compliant storage (use with --aws-access-key-id, and --endpoint args)",',
+			'  "integration: marks integration tests against Apache Spark",',
+			'  "gcs: marks a test as requiring access to gcs compliant storage (use with --gs.token, --gs.project)",',
+			'  "benchmark: collection of tests to validate read/write performance before and after a change",',
+			'  "notebook: marks tests that execute Jupyter notebooks via papermill",',
+			"]",
+			"",
+			"[tool.mypy]",
+			"strict = true",
+		].join("\n"),
+	);
+	assert.deepEqual(serviceMarkers(ws), ["s3", "integration", "gcs"]);
+	const ini = mkdtempSync(join(tmpdir(), "pim-ws-"));
+	writeFileSync(join(ini, "setup.cfg"), `[tool:pytest]\nmarkers =\n    slow: marks tests as slow (deselect with '-m "not slow"')\n    online: hits the real API\n    db(name): tests that need a running database server\naddopts = -q\n`);
+	writeFileSync(join(ini, "tox.ini"), "[pytest]\nmarkers =\n    e2e: whole flow\n");
+	assert.deepEqual(serviceMarkers(ini), ["e2e", "online", "db"], "tox.ini is read before setup.cfg");
+	assert.deepEqual(serviceMarkers(mkdtempSync(join(tmpdir(), "pim-ws-"))), []);
+	assert.ok(dockerArgs({ workspace: ws, readOnly: [] }, "n", ws, ["true"], false, false, ["s3", "gcs"]).includes('PYTEST_ADDOPTS=-m "not (s3 or gcs)"'));
+	assert.ok(!dockerArgs({ workspace: ws, readOnly: [] }, "n", ws, ["true"], false).some((a) => a.startsWith("PYTEST_ADDOPTS")));
+	assert.deepEqual([bashLimit(), bashLimit(0), bashLimit(5)], [600, 600, 5]);
+});
+
+test("sandbox: offline test runs leave the service tests out; a command that never ends is stopped and explained", needsDocker, async () => {
+	const ws = mkdtempSync(join(tmpdir(), "pim-ws-"));
+	mkdirSync(join(ws, "tests"));
+	writeFileSync(join(ws, "pyproject.toml"), '[tool.pytest.ini_options]\nmarkers = ["gcs: marks a test as requiring access to gcs compliant storage"]\n');
+	writeFileSync(join(ws, "tests/test_x.py"), "import time\n\nimport pytest\n\n\n@pytest.mark.gcs\ndef test_bucket():\n    time.sleep(600)\n\n\ndef test_ok():\n    assert True\n");
+	const bash = createBashToolDefinition(ws, { operations: sandboxOps({ workspace: ws, readOnly: [] }).bash });
+	const run = async (command: string, timeout?: number) => {
+		try {
+			const r = await bash.execute("t", { command, timeout }, undefined, () => {}, undefined as never);
+			return (r.content[0] as { text: string }).text;
+		} catch (e) {
+			return `ERR ${(e as Error).message}`;
+		}
+	};
+	const pytest = "python3 -m pytest -q -p no:cacheprovider tests/test_x.py";
+	const first = await run(pytest, 120);
+	assert.match(first, /1 passed, 1 deselected/);
+	assert.match(first, /Tests marked gcs need outside services/);
+	assert.doesNotMatch(await run(pytest, 120), /Tests marked/, "said once per workspace");
+	const t0 = Date.now();
+	const stuck = await run(`${pytest} -m gcs`, 3);
+	assert.ok(Date.now() - t0 < 30_000, "stopped at the limit");
+	assert.match(stuck, /^ERR [\s\S]*No end after 3 s[\s\S]*Command timed out after 3 seconds/);
 });
 
 // ---------------------------------------------------------------- approval flow, end to end
