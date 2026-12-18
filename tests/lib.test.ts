@@ -7,7 +7,7 @@ import { activePath, AgendaError, applyOp, MAX_PLAN_ITEMS, emptyState, openItems
 import { agedCount, ageToolResults, appendToTail, applyCut, baseTokens, boundaryAt, buildSummary, contextTokens, cutForBudget, cutValid, makeCut, measureRoom } from "../extensions/lib/compact.ts";
 import { loadConfig } from "../extensions/lib/config.ts";
 import { checkLine, checkTimeout, MAX_CHECK_MS, summarize } from "../extensions/lib/check.ts";
-import { asksForChange, filterTools, hasTestFiles, isTestPath, nativeToolCall, phaseLine, phaseOf, textToolCall, writeTargets } from "../extensions/lib/flow.ts";
+import { asksForChange, assertionFailure, filterTools, hasTestFiles, isTestPath, nativeToolCall, phaseLine, phaseOf, planSteps, textToolCall, writeTargets } from "../extensions/lib/flow.ts";
 import { repairArgs } from "../extensions/lib/args.ts";
 import { withoutHeredocBodies } from "../extensions/lib/danger.ts";
 import { syntaxError } from "../extensions/lib/syntax.ts";
@@ -436,4 +436,102 @@ test("syntax gate: the project's own Python decides what parses; one that cannot
 	rmSync(py);
 	writeFileSync(file, "x = 1\n");
 	assert.equal(await syntaxError(exec, ws, file), null);
+});
+
+test("planSteps: activities are part of every step, not steps; a plan of activities becomes the goal (seen live: iceberg-4701 dev)", () => {
+	const live = [
+		"Create a reproduction script `reproduce_issue.py` that fails.",
+		"Locate the rebinding logic in `pyiceberg/expressions/visitors.py`.",
+		"Implement the fix to handle integer-to-long promotion during rebinding.",
+		"Verify the fix with the reproduction script.",
+	];
+	assert.deepEqual(planSteps(live, "x"), { steps: [live[2]], dropped: [live[0], live[1], live[3]] });
+	for (const step of [
+		"Reproduce the bug",
+		"1. First, investigate how dates are parsed",
+		"Find where the total is computed",
+		"Identify the root cause of the crash",
+		"Run the tests to make sure nothing broke",
+		"Then confirm the change works",
+		"Write a minimal repro for the crash",
+	]) {
+		assert.equal(planSteps([step, "Add --json output"], "").dropped[0], step, step);
+	}
+	for (const step of [
+		"Validate email input before saving",
+		"Check permissions before deleting a file",
+		"Find the user by email",
+		"Read the config file at startup",
+		"Add tests for parse()",
+		"Test that parse() rejects empty input",
+		"Implement the CLI with add and list",
+	]) {
+		assert.deepEqual(planSteps([step], "").dropped, [], step);
+	}
+	assert.deepEqual(planSteps(["Reproduce the issue", "Verify the fix"], "Fix NULL rows in filtered scans"), {
+		steps: ["Fix NULL rows in filtered scans"],
+		dropped: ["Reproduce the issue", "Verify the fix"],
+	});
+});
+
+test("agenda: a second plan replaces the steps not started yet; begun and finished ones stay, no duplicates (seen live: iceberg-4701 dev)", () => {
+	let s = applyOp(setGoal(emptyState(), "fix it"), { op: "plan", items: ["Repro", "Locate", "Fix", "Verify"] }).state;
+	assert.equal(activePath(s).task?.text, "Repro");
+	s = applyOp(s, { op: "plan", items: ["Repro", "Locate", "Fix it", "Verify"] }).state;
+	assert.deepEqual(
+		s.agenda.map((i) => [i.id, i.text, i.status]),
+		[
+			["1", "Repro", "doing"],
+			["2", "Locate", "todo"],
+			["3", "Fix it", "todo"],
+			["4", "Verify", "todo"],
+		],
+	);
+	s = applyOp(s, { op: "done" }).state;
+	s = applyOp(s, { op: "add", text: "Docs" }).state;
+	assert.equal(s.agenda.length, 5, "add still appends");
+	s = applyOp(s, { op: "plan", items: ["Fix it."] }).state;
+	assert.deepEqual(
+		s.agenda.map((i) => [i.id, i.text, i.status]),
+		[
+			["1", "Repro", "done"],
+			["2", "Locate", "doing"],
+			["3", "Fix it.", "todo"],
+		],
+	);	let r = applyOp(setGoal(emptyState(), "g"), { op: "plan", items: ["a", "b", "c"] }).state;
+	r = applyOp(r, { op: "start", id: "3" }).state;
+	r = applyOp(r, { op: "plan", items: ["d"] }).state;
+	assert.deepEqual(
+		r.agenda.map((i) => [i.id, i.text, i.status]),
+		[
+			["1", "c", "doing"],
+			["2", "d", "todo"],
+		],
+		"steps not started are replaced, the rest renumbered",
+	);
+});
+
+test("assertionFailure: the test ran and the code did something else, in each runner's words; a broken test or build is not one", () => {
+	for (const tail of [
+		"FAILURE: Expected [1, 3], but got [4, 3, 2, 1]",
+		"E       assert -1 == 5\nFAILED tests/test_calc.py::test_add - assert -1 == 5",
+		"AssertionError: totals differ",
+		"    calc_test.go:9: got -1, want 5\n--- FAIL: TestAdd (0.00s)\nFAIL\tex/calc\t0.002s",
+		"org.opentest4j.AssertionFailedError: expected: <5> but was: <-1>",
+		"Expected: 5\n    Received: -1",
+		"thread 'tests::add' panicked at src/lib.rs:9:5:\nassertion `left == right` failed",
+		"Failure/Error: expect(add(2, 3)).to eq(5)",
+	]) {
+		assert.equal(assertionFailure(tail), true, tail);
+	}
+	for (const tail of [
+		"ImportError: cannot import name 'SqliteCatalog' from 'pyiceberg.catalog.sql'",
+		"ERROR collecting tests/test_calc.py\nE   ModuleNotFoundError: No module named 'calc'",
+		"# ex/calc\n./calc.go:3:2: undefined: x\nFAIL\tex/calc [build failed]",
+		"TypeError: add() missing 1 required positional argument: 'b'",
+		"TypeError: expected str, got int",
+		"no tests ran in 0.01s",
+	]) {
+		assert.equal(assertionFailure(tail), false, tail);
+	}
 });

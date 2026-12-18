@@ -131,6 +131,8 @@ import {
 	TOOLS_FOR,
 	writeTargets,
 	asksForChange,
+	assertionFailure,
+	planSteps,
 } from "./lib/flow.ts";
 import { GateTracker } from "./lib/gates.ts";
 
@@ -441,6 +443,14 @@ export default function piMicro(pi: ExtensionAPI) {
 		});
 		checking = run.catch(() => undefined);
 		return run;
+	}
+
+	/** Whether code (not tests) changed since the step began (its checkpoint); true when that cannot be told. */
+	async function codeChangedInStep(cwd: string): Promise<boolean> {
+		if (!lastSha) return true;
+		const check = state.brief?.check ?? "";
+		const changed = await changedSince(sandboxExec, cwd, lastSha);
+		return !changed || changed.some(([, p]) => !p.startsWith(".git/") && isCodePath(p) && !isTestPath(p, check));
 	}
 
 	function markProgress(): void {
@@ -897,7 +907,19 @@ export default function piMicro(pi: ExtensionAPI) {
 					);
 				}
 			}
-			const items = Array.isArray(params.items) ? params.items.map((i) => (typeof i === "string" ? i : i.text)) : params.items;
+			let items = Array.isArray(params.items) ? params.items.map((i) => (typeof i === "string" ? i : i.text)) : params.items;
+			let planNote = "";
+			if (params.op === "plan" && on("gates") && items !== undefined) {
+				const listed = Array.isArray(items) ? items.map(String) : String(items).split(/\n|;/).map((t) => t.trim()).filter(Boolean);
+				const { steps, dropped } = planSteps(listed, state.brief?.summary ?? state.goal);
+				if (dropped.length) {
+					items = steps;
+					planNote =
+						`\nNot steps, because every step already holds them (its failing test reproduces, finding the code is part of the work, the check that closes it verifies): ` +
+						`${dropped.map((d) => `«${clip(d, 80)}»`).join(", ")}. If one of them is a behaviour the code must have, add it with op=add.`;
+					log("plan_activities", { dropped: dropped.length, steps: steps.length });
+				}
+			}
 			const op = {
 				...params,
 				items,
@@ -916,7 +938,7 @@ export default function piMicro(pi: ExtensionAPI) {
 			const next = ["plan", "done", "block", "start"].includes(op.op) && on("gates") ? await afterStepClosed(ctx.cwd, op.op === "done" ? closing : undefined) : "";
 			log("agenda", { op: op.op, id: op.id, milestoneDone: result.milestoneDone });
 			status(ctx);
-			return { content: [{ type: "text", text: result.message + next }], details: { op: op.op } };
+			return { content: [{ type: "text", text: result.message + planNote + next }], details: { op: op.op } };
 		},
 	});
 
@@ -2063,10 +2085,19 @@ export default function piMicro(pi: ExtensionAPI) {
 		const paths = event.toolName === "bash" ? writeTargets(String(input.command ?? "")) : [String(input.path ?? "")];
 		if (paths.some((p) => isTestPath(p, state.brief?.check))) gates.stepTests = true;
 		// The change is measured right away: its result is part of what the model sees for this call.
+		const failedOn = lastCheck && !lastCheck.ok ? lastCheck.tail : "";
 		const r = await runCheck(ctx.cwd, "changed");
 		if (!r) return withExtra();
 		let note: string;
-		if (r.ok && before === "build") {
+		if (r.ok && before === "build" && assertionFailure(failedOn) && !(await codeChangedInStep(ctx.cwd))) {
+			// Seen live (iceberg-4701, dev): «FAILURE: Expected [1, 3], but got [4, 3, 2, 1]», then the test was edited to
+			// expect [4, 3, 2, 1], the bug itself, and the harness closed the step on it.
+			log("step_held", { why: "only tests changed after an assertion failed" });
+			note =
+				"CHECK passing, but the step stays open: the test failed on an assertion (the code did something else), and since the step began only tests changed, no code. " +
+				"A test changed to expect what the code does proves nothing. If the goal asks for what the test expects now, close the step with agenda op=done and say why in note; " +
+				"if not, put the expectation back and change the code.";
+		} else if (r.ok && before === "build") {
 			const { task } = activePath(state);
 			state = applyOp(state, { op: "done", note: "check passes (closed by the harness)" } as AgendaOp).state;
 			markProgress();

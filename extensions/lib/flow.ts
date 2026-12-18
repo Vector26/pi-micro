@@ -112,7 +112,11 @@ export function phaseLine(phase: Phase, s: MicroState, f: FlowFacts, ui: boolean
 				? "UNDERSTAND: unclear what to build? Call ask: one question with 2-4 short options for each open point that changes the result (at most 5). Clear? Call brief."
 				: "UNDERSTAND: nobody can answer questions in this run. Read what you need, then call brief (open points go in assumptions).";
 		case "plan":
-			return "PLAN: call agenda op=plan with 2-6 steps. Step 1 is the smallest version that runs end to end; then one feature per step, easiest first.";
+			return (
+				"PLAN: call agenda op=plan with 1-6 steps, each a behaviour the code must have. Every step starts with a failing test and closes when it passes, " +
+				"so reproducing, finding the code and checking are part of each step, not steps. New code: step 1 is the smallest version that runs end to end, " +
+				"then one feature per step. A bug: one step per wrong behaviour."
+			);
 		case "test":
 			return `${stepLabel(s)} · TEST: write a test that fails until this step works. Only test files can change now.`;
 		case "build": {
@@ -209,6 +213,51 @@ export function hasTestFiles(dir: string, check = "", depth = 4, rel = ""): bool
 	}
 	if (depth <= 0) return false;
 	return entries.some((e) => e.isDirectory() && !e.name.startsWith(".") && !SKIP.has(e.name) && hasTestFiles(dir, check, depth - 1, rel ? `${rel}/${e.name}` : e.name));
+}
+
+/**
+ * A plan step that is an activity every step already holds, not a behaviour of the code: reproducing the bug (the
+ * failing test a step starts with), finding the code, checking the fix (the check that closes the step). Seen live
+ * (iceberg-4701, dev): planned «Create a reproduction script that fails», «Locate the rebinding logic», «Implement the
+ * fix», «Verify the fix»; step 1 could only close on a passing check, so the model made the script expect the bug.
+ */
+const ACTIVITY = new RegExp(
+	[
+		String.raw`^(?:re)?produc(?:e|ing)\b|^(?:investigate|analy[sz]e|understand|explore|research|debug|locate)\b|^look\s+(?:at|for|into)\b`,
+		String.raw`^(?:create|write|add|make|build)\s+(?:an?\s+|the\s+)?(?:\w+\s+)?(?:reproduction|repro|reproducer)\b`,
+		String.raw`^(?:find|identify|inspect|examine|review|read|study|trace)\b.*\b(?:code|logic|function|method|class|module|implementation|source|cause|bug|issue|where|how|location)\b`,
+		String.raw`^(?:verify|confirm|check|validate|test|run|re-?run)\b.*\b(?:fix|change|changes|tests?|suite|reproduction|repro|script|works|passes|regressions?)\b`,
+	].join("|"),
+	"i",
+);
+
+/**
+ * The steps of a plan split into behaviours and activities (see ACTIVITY). A plan of activities only becomes one step:
+ * the goal's summary.
+ */
+export function planSteps(items: string[], summary: string): { steps: string[]; dropped: string[] } {
+	const strip = (t: string) => t.replace(/^\s*(?:(?:step\s*)?\d+[.):]\s*|[-*]\s*)?(?:(?:first|then|next|finally|now)[,:]?\s+)?/i, "");
+	const dropped = items.filter((t) => ACTIVITY.test(strip(t)));
+	const steps = items.filter((t) => !ACTIVITY.test(strip(t)));
+	return { steps: steps.length || !dropped.length ? steps : [clip(summary || dropped.join("; "), 160)], dropped };
+}
+
+/**
+ * A failure where the test ran and found the code doing something else (an assertion, "expected X, got Y"), not one where
+ * the test or the build broke first. Only then does the test state a behaviour the code lacks.
+ */
+const ASSERTED = new RegExp(
+	[
+		String.raw`AssertionError|AssertionFailedError|^E\s+assert\b|assertion (?:\x60[^\x60]*\x60 )?failed|expected:<[\s\S]*?> but was:<`,
+		String.raw`Expected:[^\n]*\n\s*Received:|Failure\/Error: expect|^\s*--- FAIL: `,
+		String.raw`\bexpected\b[^\n]{0,200}?\b(?:but\s+)?(?:got|was|received|found|actual)\b|\bgot\b[^\n]{0,200}?\bwant(?:ed)?\b`,
+	].join("|"),
+	"im",
+);
+const BROKE_FIRST = /\[build failed\]|\b(?:ImportError|ModuleNotFoundError|SyntaxError|IndentationError|TypeError|AttributeError|NameError)\b|ERROR collecting|error: could not compile|cannot find symbol|COMPILATION ERROR/;
+
+export function assertionFailure(tail: string): boolean {
+	return ASSERTED.test(tail) && !BROKE_FIRST.test(tail);
 }
 
 const CHANGE_VERBS = "fix|implement|add|change|update|make|remove|delete|refactor|create|write|build|support|handle|rename|replace|correct|resolve|improve|convert|migrate";

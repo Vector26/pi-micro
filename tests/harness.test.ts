@@ -653,3 +653,36 @@ test("gate: before the brief a blocked write is shown how to try the code withou
 	assert.match(views[4], /\b42\b/, "code fed to the interpreter runs before the brief");
 	assert.equal(existsSync(join(session.sessionManager.getCwd(), "repro.py")), false);
 });
+
+test("flow: activities are not plan steps, and a step does not close on a test edited to expect what the code does (seen live: iceberg-4701 dev)", async (t) => {
+	const check: CheckRunner = async (_c, dir) => {
+		const read = (f: string) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), "utf8") : "");
+		const test = read("tests/test_calc.py");
+		if (!test) return summarize(5, "no tests ran in 0.01s", 1);
+		const got = read("calc.py").includes("a + b") ? 5 : -1;
+		const want = Number(/== (-?\d+)/.exec(test)?.[1]);
+		return got === want ? summarize(0, "1 passed", 1) : summarize(1, `E       assert ${got} == ${want}\nFAILED tests/test_calc.py::test_add - assert ${got} == ${want}\n1 failed`, 1);
+	};
+	const { session, faux, cwd, events } = await harness(t, { check, env: { PI_MICRO_OFF: "plain,mutants" } });
+	writeFileSync(join(cwd, "calc.py"), "def add(a, b):\n    return a - b\n");
+	const { views, step } = recorder();
+	const testFile = (want: number) => call("write", { path: "tests/test_calc.py", content: `from calc import add\n\ndef test_add():\n    assert add(2, 3) == ${want}\n` });
+	faux.setResponses([
+		step(() => call("brief", BRIEF)),
+		step(() => call("agenda", { op: "plan", items: ["Create a reproduction script that fails", "add() returns the sum", "Verify the fix with the tests"] })),
+		step(() => testFile(5)),
+		step(() => testFile(-1)),
+		step(() => testFile(5)),
+		step(() => call("write", { path: "calc.py", content: "def add(a, b):\n    return a + b\n" })),
+		step(() => say("C1: add(2, 3) == 5 (tests/test_calc.py).")),
+	]);
+	await session.prompt("Fix the bug in calc.py: add subtracts");
+	await session.agent.waitForIdle();
+
+	assert.match(views[2], /Not steps[\s\S]*«Create a reproduction script that fails», «Verify the fix with the tests»/);
+	assert.match(views[2], /STEP 1\/1 «add\(\) returns the sum»/);
+	assert.match(views[4], /CHECK passing, but the step stays open[\s\S]*only tests changed, no code/);
+	assert.doesNotMatch(views[4], /closed by the harness/);
+	assert.match(views[6], /Step 1 «add\(\) returns the sum» is done \(closed by the harness\)/, "code made the test pass: closed");
+	assert.deepEqual(events().filter((e) => e.event === "step_held").length, 1);
+});

@@ -169,6 +169,16 @@ function cleanTexts(items: unknown): string[] {
 
 export const MAX_PLAN_ITEMS = 6;
 
+/** Step text compared loosely: case, spacing and end punctuation do not make two steps different. */
+function sameText(t: string): string {
+	return t.toLowerCase().replace(/\s+/g, " ").replace(/[\s.;:!]+$/, "").trim();
+}
+
+function renumber(item: Item, id: string): void {
+	item.id = id;
+	item.children.forEach((c, i) => renumber(c, `${id}.${i + 1}`));
+}
+
 export function applyOp(s: MicroState, op: AgendaOp): OpResult {
 	const agenda = cloneItems(s.agenda);
 	const state: MicroState = { ...s, agenda };
@@ -201,7 +211,17 @@ export function applyOp(s: MicroState, op: AgendaOp): OpResult {
 					if (first) startLeaf(agenda, first);
 				}
 			} else {
-				for (const text of texts) agenda.push({ id: String(agenda.length + 1), text, status: "todo", children: [] });
+				// A new plan replaces the steps not started yet; steps begun or finished stay. Seen live (iceberg-4701, dev):
+				// a re-plan without its finished first step was appended, and the agenda listed the same three steps twice.
+				if (op.op === "plan") {
+					for (let i = agenda.length - 1; i >= 0; i--) if (agenda[i].status === "todo") agenda.splice(i, 1);
+					agenda.forEach((item, i) => renumber(item, String(i + 1)));
+				}
+				const kept = new Set(agenda.map((item) => sameText(item.text)));
+				for (const text of texts) {
+					if (op.op === "plan" && kept.has(sameText(text))) continue;
+					agenda.push({ id: String(agenda.length + 1), text, status: "todo", children: [] });
+				}
 			}
 			progress = true;
 			break;
