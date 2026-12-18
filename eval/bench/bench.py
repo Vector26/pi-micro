@@ -239,6 +239,20 @@ def overlay(src_root, dst_root, files):
             shutil.copy2(s, dst_root / f)
 
 
+# Test files and what tests load (conftest.py), as graded: put back as the seed has them before grading.
+TEST_PATH = re.compile(r"(^|/)(tests?|src/test)/|(^|/)(test_[^/]*\.py|[^/]*_test\.py|conftest\.py)$")
+
+
+def restore_tests(wd, seed):
+    """Puts back every test file the seed has, as it was there: a run's edits to existing tests are not graded."""
+    sh(["git", "add", "-A"], cwd=wd, check=False)
+    st = sh(["git", "diff", "--cached", "--name-status", "--no-renames", seed], cwd=wd, check=False).stdout
+    files = [l.split("\t", 1)[1] for l in st.splitlines() if l[:1] in "MD" and TEST_PATH.search(l.split("\t", 1)[1])]
+    if files:
+        sh(["git", "checkout", seed, "--", *files], cwd=wd, check=False)
+    return files
+
+
 def copy_ws(src, dst):
     shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "target"))
 
@@ -425,6 +439,7 @@ def one_run(t, meta, variant, rep, code, run_root, embed=False):
     grade_ws = run_root / "grade" / key
     shutil.rmtree(grade_ws, ignore_errors=True)
     copy_ws(ws, grade_ws)
+    restored = restore_tests(grade_ws, meta["seed_commit"])
     overlay(TASKS / t["id"] / "hidden", grade_ws, meta["test_files"])
     got, tail = run_tests(t["lang"], grade_ws, meta["test_files"])
     (run_dir / "grade.json").write_text(json.dumps(got, indent=1))
@@ -444,7 +459,7 @@ def one_run(t, meta, variant, rep, code, run_root, embed=False):
         "f2p_passed": f2p_ok, "f2p_total": len(meta["fail_to_pass"]), "p2p_passed": p2p_ok, "p2p_total": len(meta["pass_to_pass"]),
         "seconds": seconds, "timed_out": timed_out, "exit_code": code_, "embed": embed and variant == "dev",
         "diff_lines": sum(1 for l in diff.splitlines() if l[:1] in "+-" and l[:3] not in ("+++", "---")),
-        "files_changed": len(re.findall(r"^diff --git", diff, re.M)),
+        "files_changed": len(re.findall(r"^diff --git", diff, re.M)), "restored_tests": restored,
         "events": counts, "web_urls": urls, "web_leak": leaked, **metrics(sessions),
         "finished": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }

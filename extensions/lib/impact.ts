@@ -12,7 +12,7 @@
  */
 import { basename } from "node:path";
 import { simpleCommands } from "./danger.ts";
-import { type CodeIndex, defsOf, enclosing, fileGraph, type Sym, similarCode, usesOf, vectorOf } from "./index.ts";
+import { type Chunk, type CodeIndex, defsOf, enclosing, fileGraph, type Sym, similarCode, usesOf, vectorOf } from "./index.ts";
 
 export interface Touched {
 	file: string;
@@ -47,7 +47,7 @@ export interface Impact {
 }
 
 /** Tests that need services the sandbox does not have (no network): listed, never run by the harness. */
-export const SERVICE_TESTS = /(^|\/)(integration|integration_tests|e2e|system|benchmarks?|perf)(\/|$)/i;
+export const SERVICE_TESTS = /(^|\/)(integration|integration_tests|e2e|system|benchmarks?|perf)(\/|$)|(^|\/)(integration_test|test_integration)[^/]*$/i;
 
 export const qualified = (t: { name: string; parent?: string }) => (t.parent ? `${t.parent}.${t.name}` : t.name);
 
@@ -161,25 +161,34 @@ export function impactOf(ws: string, index: CodeIndex, list: Touched[], isTest: 
 			: [];
 		const callerDefs = new Set(callers.map((s) => `${s.file}:${s.in}`));
 		const v = index.vectors && t.line ? vectorOf(ws, index, t.file, t.line) : undefined;
-		const similar = v
-			? similarCode(ws, index, v, 3, (c) => isTest(c.file) || (c.file === t.file && c.sym.line === t.line) || callerDefs.has(`${c.file}:${qualified(c.sym)}`) || c.sym.kind === "module").map(
-					(h) => `${h.name} (${h.file}:${h.line})`,
-				)
-			: [];
+		// Look-alike code elsewhere: not the definition itself, its own class's other methods, class headers, or its callers.
+		const skip = (c: Chunk) =>
+			isTest(c.file) ||
+			c.sym.kind === "module" ||
+			c.sym.kind === "class" ||
+			(c.file === t.file && (c.sym.line === t.line || (!!t.parent && c.sym.parent === t.parent))) ||
+			callerDefs.has(`${c.file}:${qualified(c.sym)}`);
+		const similar = v ? similarCode(ws, index, v, 3, skip).map((h) => `${h.name} (${h.file}:${h.line})`) : [];
 		return { t, callers, tests, siblings, similar };
 	});
 }
 
-/** Test files by how directly they reach the change (a test that calls it first), then by how many tests do. */
+/**
+ * Test files that exercise most of the change first (how many of the touched definitions their tests reach), then the
+ * ones that reach it most directly, then the ones with the most tests that do.
+ */
 export function testsByReach(impacts: Impact[]): string[] {
-	const best = new Map<string, [number, number]>();
+	const best = new Map<string, [number, number, number]>();
 	for (const i of impacts)
 		for (const [f, r] of i.tests) {
-			const [d, n] = best.get(f) ?? [9, 0];
-			best.set(f, [Math.min(d, r.depth), n + r.names.size]);
+			const [defs, d, n] = best.get(f) ?? [0, 9, 0];
+			best.set(f, [defs + 1, Math.min(d, r.depth), n + r.names.size]);
 		}
-	return [...best.entries()].sort((a, b) => a[1][0] - b[1][0] || b[1][1] - a[1][1]).map(([f]) => f);
+	return [...best.entries()].sort((a, b) => b[1][0] - a[1][0] || a[1][1] - b[1][1] || b[1][2] - a[1][2]).map(([f]) => f);
 }
+
+/** The test file (or Maven class) a failed test id is in. */
+export const testFileOf = (id: string) => id.split("::")[0].split("#")[0];
 
 function where(t: Touched): string {
 	return t.kind === "removed" ? `${t.file}, removed` : t.kind === "name" ? `${t.file}, top level` : `${t.file}:${t.line}-${t.end}`;

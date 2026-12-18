@@ -104,7 +104,7 @@ import {
 	usesOf,
 	vectorsFile,
 } from "./lib/index.ts";
-import { type Failure, failuresIn, type Impact, impactNote, impactOf, SERVICE_TESTS, searchPattern, testCommandFor, testsByReach, touched } from "./lib/impact.ts";
+import { type Failure, failuresIn, type Impact, impactNote, impactOf, SERVICE_TESTS, searchPattern, testCommandFor, testFileOf, testsByReach, touched } from "./lib/impact.ts";
 import { cannotIn, hedgeIn, rewordedErrors, ripples, unfinished } from "./lib/finish.ts";
 import { mutantBlock, survivors } from "./lib/mutate.ts";
 import { BRIEF_PLAIN, CASE_HINT, casesOf, EXAMPLE_QUESTION, exampleOf, JARGON_MAX, jargonShare, plainBrief, plainCases, plainMessage, USAGE_HEAD, usageOf, type SideLLM, type SideUI, sideChat, translateCorrection } from "./lib/plain.ts";
@@ -175,8 +175,12 @@ export function useCheckRunner(r: CheckRunner): () => void {
 const TEST_BLOCKS = 3;
 /** Follow-ups per request when a headless run stops before the work is done. */
 const MAX_NUDGES = 2;
-/** The existing tests the change reaches, run by the harness at review: at most this many files, this long. */
+/**
+ * The existing tests the change reaches, run by the harness at review: at most this many files, each in its own run of at
+ * most AFFECTED_FILE_MS (seen on iceberg: tests/io/test_pyarrow.py never finishes without the network), AFFECTED_MS in all.
+ */
 const AFFECTED_FILES = 6;
+const AFFECTED_FILE_MS = 90_000;
 const AFFECTED_MS = 300_000;
 /** Folders a project's tests need that git does not track (environments, dependencies): linked into a baseline copy. */
 const ENV_DIRS = [".venv", "venv", "node_modules", ".m2repo", ".maven", ".jdk"];
@@ -309,8 +313,11 @@ export default function piMicro(pi: ExtensionAPI) {
 	let lastGaps: string[] = [];
 	/** Existing tests the change broke (the harness ran them at review; lib/impact.ts). */
 	let lastRegressions: Failure[] = [];
-	/** Existing tests' results at the baseline, by test id: true when it passed before the change. */
-	const baselinePassed = new Map<string, boolean>();
+	/** The test files (or classes) run at the baseline, and the tests that failed there. */
+	const baselineRan = new Set<string>();
+	const baselineFailed = new Set<string>();
+	/** Test files that did not finish in time here: not run again. */
+	const slowTests = new Set<string>();
 	/** What the blast radius notes and the automatic lookups already showed: never twice the same. */
 	const impactShown = new Map<string, string>();
 	const autoLooked = new Set<string>();
@@ -477,11 +484,11 @@ export default function piMicro(pi: ExtensionAPI) {
 		return impacts;
 	}
 
-	/** The existing test files a change reaches that can run here (integration tests need services), closest first. */
-	function runnableTests(impacts: Impact[]): string[] {
+	/** The existing test files a change reaches that can run here (integration tests need services, some never finish), best first. */
+	function runnableTests(impacts: Impact[], k: number): string[] {
 		return testsByReach(impacts)
-			.filter((f) => !SERVICE_TESTS.test(f))
-			.slice(0, AFFECTED_FILES);
+			.filter((f) => !SERVICE_TESTS.test(f) && !slowTests.has(f))
+			.slice(0, k);
 	}
 
 	/**
@@ -494,32 +501,36 @@ export default function piMicro(pi: ExtensionAPI) {
 		const check = state.brief?.check ?? "";
 		if (!on("index") || !check) return [];
 		const t0 = Date.now();
-		const files = runnableTests(await radius(cwd, change, undefined, 6));
-		const command = testCommandFor(check, files);
-		if (!command) return [];
-		const now = await checkRunner(command, cwd, AFFECTED_MS).catch(() => undefined);
-		const failed = now && !now.ok && now.code !== null ? failuresIn(now.output ?? now.tail) : [];
-		const unknown = failed
-			.filter((f) => !baselinePassed.has(f.id))
-			.map((f) => f.id)
-			.slice(0, 40);
-		if (unknown.length) {
-			const before = await checkRunner(baselineCommand(check, unknown), cwd, AFFECTED_MS).catch(() => undefined);
+		const files = runnableTests(await radius(cwd, change, undefined, 6), AFFECTED_FILES);
+		if (!testCommandFor(check, files)) return [];
+		// One run per file: a file that hangs here costs its own time only, and is not run again.
+		const failed: Failure[] = [];
+		const end = Date.now() + AFFECTED_MS;
+		for (const f of files) {
+			const left = end - Date.now();
+			const r = left > 10_000 ? await checkRunner(testCommandFor(check, [f]) ?? "", cwd, Math.min(AFFECTED_FILE_MS, left)).catch(() => undefined) : undefined;
+			if (!r || r.code === null) slowTests.add(f);
+			else if (!r.ok) failed.push(...failuresIn(r.output ?? r.tail));
+		}
+		// The files with failures, run once more on the baseline's code: a test that fails there too is not this work's.
+		const fresh = [...new Set(failed.map((f) => testFileOf(f.id)))].filter((f) => !baselineRan.has(f));
+		if (fresh.length) {
+			const before = await checkRunner(baselineCommand(check, fresh), cwd, Math.min(AFFECTED_MS, AFFECTED_FILE_MS * fresh.length)).catch(() => undefined);
 			const out = before?.output ?? before?.tail ?? "";
 			// Only a run that got as far as running the tests says anything about them.
 			if (before && before.code !== null && /\d+ (passed|failed)|Tests run: \d+/.test(out)) {
-				const failedBefore = new Set(failuresIn(out).map((f) => f.id));
-				for (const id of unknown) baselinePassed.set(id, !failedBefore.has(id));
+				for (const f of fresh) baselineRan.add(f);
+				for (const f of failuresIn(out)) baselineFailed.add(f.id);
 			}
 		}
-		lastRegressions = failed.filter((f) => baselinePassed.get(f.id) !== false);
-		log("regressions", { files: files.length, ok: !!now?.ok, failed: failed.length, broken: lastRegressions.length, ms: Date.now() - t0 });
+		lastRegressions = failed.filter((f) => !baselineFailed.has(f.id));
+		log("regressions", { files: files.length, slow: files.filter((f) => slowTests.has(f)).length, failed: failed.length, broken: lastRegressions.length, ms: Date.now() - t0 });
 		return lastRegressions.length ? [regressionLine(check)] : [];
 	}
 
 	function regressionLine(check: string): string {
 		const n = lastRegressions.length;
-		const known = lastRegressions.every((f) => baselinePassed.get(f.id));
+		const known = lastRegressions.every((f) => baselineRan.has(testFileOf(f.id)));
 		return (
 			`${n} existing test${n > 1 ? "s" : ""} ${known ? `passed before your change and fail${n > 1 ? "" : "s"} now` : `fail${n > 1 ? "" : "s"} now`} (the harness ran the tests your change reaches): ` +
 			`${lastRegressions
@@ -674,7 +685,9 @@ export default function piMicro(pi: ExtensionAPI) {
 		laterAsks = 0;
 		lastGaps = [];
 		lastRegressions = [];
-		baselinePassed.clear();
+		baselineRan.clear();
+		baselineFailed.clear();
+		slowTests.clear();
 		impactShown.clear();
 		autoLooked.clear();
 		lastCheck = undefined;
@@ -2006,7 +2019,7 @@ export default function piMicro(pi: ExtensionAPI) {
 				try {
 					const change = await changeSince(ctx.cwd);
 					const impacts = change ? await radius(ctx.cwd, change, files, 4) : [];
-					const note = impactNote(impacts, testCommandFor(check, runnableTests(impacts)), impactShown);
+					const note = impactNote(impacts, testCommandFor(check, runnableTests(impacts, 3)), impactShown);
 					if (note) extra.push({ type: "text", text: `\n${note}` });
 					log("impact", { defs: impacts.length, callers: impacts.reduce((n, i) => n + i.callers.length, 0), tests: testsByReach(impacts).length, ms: Date.now() - t0 });
 				} catch (e) {

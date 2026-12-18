@@ -10,7 +10,7 @@ import type { Context } from "@mariozechner/pi-ai";
 import { summarize } from "../extensions/lib/check.ts";
 import { isTestPath } from "../extensions/lib/flow.ts";
 import { failuresIn, impactNote, impactOf, searchPattern, testCommandFor, testsByReach, touched } from "../extensions/lib/impact.ts";
-import { buildIndex, indexPath, loadVectors, saveVectors, vectorsFile } from "../extensions/lib/index.ts";
+import { buildIndex, embedChunks, indexPath, loadVectors, saveVectors, vectorsFile } from "../extensions/lib/index.ts";
 import { call, harness, say, seen } from "./helpers.ts";
 
 const CORE = "def base(x):\n    return x + 1\n\n\ndef mid(x):\n    return base(x) * 2\n\n\ndef top(x):\n    return mid(x) - 1\n";
@@ -88,6 +88,32 @@ test("impact: a top-level name's users are the definitions that read it; the lin
 	assert.deepEqual(i.callers.map((s) => `${s.in}@${s.file}:${s.line}`).sort(), ["base@pkg/other.py:5", "cap@pkg/use.py:5"]);
 });
 
+test("impact: code that does the same by meaning is named, by the vectors; the changed definition's own class is not", async (t) => {
+	const { createServer } = await import("node:http");
+	// A stub endpoint: top and peak do the same (one direction), everything else another.
+	const server = createServer((req, res) => {
+		let body = "";
+		req.on("data", (c) => (body += c));
+		req.on("end", () => {
+			const input = JSON.parse(body).input as string[];
+			res.setHeader("content-type", "application/json");
+			res.end(JSON.stringify({ data: input.map((s, index) => ({ index, embedding: /return mid\(x\) - |def peak|def climb/.test(s) ? [1, 0.2] : [0, 1] })) }));
+		});
+	});
+	await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+	t.after(() => server.close());
+	const { ws, diff, index } = changed((ws) => {
+		writeFileSync(join(ws, "pkg/core.py"), CORE.replace("mid(x) - 1", "mid(x) - 2"));
+		writeFileSync(join(ws, "pkg/hill.py"), "def peak(x):\n    return x * 3\n\n\nclass Hill:\n    def climb(self, x):\n        return x\n");
+	});
+	const env = { ...process.env, PI_MICRO_EMBED_CACHE: mkdtempSync(join(tmpdir(), "pim-emb-")) };
+	assert.ok(await embedChunks(ws, index, `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, "m", undefined, env));
+	const [i] = impactOf(ws, index, touched(index, diff, isTest).filter((x) => x.name === "top"), isTest);
+	assert.deepEqual(i.similar, ["peak (pkg/hill.py:1)", "Hill.climb (pkg/hill.py:6)"]);
+	assert.match(impactNote([i], undefined, new Map()), /\(the call map and the meaning index\)|\(the code index and the meaning index\)/);
+	assert.match(impactNote([i], undefined, new Map()), /Similar code by meaning \(check it too\): peak \(pkg\/hill\.py:1\), Hill\.climb \(pkg\/hill\.py:6\)/);
+});
+
 test("impact: with no test calling into the change, the test files that import its file are named", () => {
 	const { ws, diff, index } = changed((ws) => writeFileSync(join(ws, "pkg/core.py"), `${CORE}\n\ndef unused(x):\n    return x\n`));
 	const [i] = impactOf(ws, index, touched(index, diff, isTest), isTest);
@@ -145,9 +171,13 @@ test("blast radius in a session: every code change shows what it can affect; at 
 	const code = (dir: string) => readFileSync(join(dir, "pkg/core.py"), "utf8");
 	const { session, faux, cwd, events, checks } = await harness(t, {
 		check: async (command, dir) => {
-			if (command.includes("git archive")) return summarize(0, "1 passed in 0.01s", 1);
+			// tests/test_top.py::test_other fails before the change too: not this work's.
+			const other = "FAILED tests/test_top.py::test_other - boom";
+			if (command.includes("git archive")) return summarize(1, `${other}\n1 failed, 1 passed in 0.01s`, 1);
 			if (command.includes("tests/test_top.py"))
-				return code(dir).includes("x + 2") && !code(dir).includes("- 3") ? summarize(1, "F\nFAILED tests/test_top.py::test_top - assert 5 == 3\n1 failed in 0.01s", 1) : summarize(0, "1 passed in 0.01s", 1);
+				return code(dir).includes("x + 2") && !code(dir).includes("- 3")
+					? summarize(1, `FAILED tests/test_top.py::test_top - assert 5 == 3\n${other}\n2 failed in 0.01s`, 1)
+					: summarize(1, `${other}\n1 failed, 1 passed in 0.01s`, 1);
 			return code(dir).includes("x + 2") ? summarize(0, "1 passed in 0.01s", 1) : summarize(1, "assert base(1) == 3\n1 failed in 0.01s", 1);
 		},
 	});
@@ -173,13 +203,46 @@ test("blast radius in a session: every code change shows what it can affect; at 
 	assert.deepEqual(
 		runs.map((e) => [e.failed, e.broken]),
 		[
-			[1, 1],
-			[0, 0],
+			[2, 1],
+			[1, 0],
 		],
 	);
-	assert.equal(checks.filter((c) => c.includes("git archive")).length, 1, "the baseline is run once, for the failing test only");
-	assert.match(checks.find((c) => c.includes("git archive")) ?? "", /cd "\$B" && python3 -m pytest -q tests\/test_top\.py::test_top$/);
+	assert.equal(checks.filter((c) => c.includes("git archive")).length, 1, "the baseline is run once, for the file with the failure");
+	assert.match(checks.find((c) => c.includes("git archive")) ?? "", /cd "\$B" && python3 -m pytest -q tests\/test_top\.py$/);
 	assert.equal(faux.getPendingResponseCount(), 0);
+});
+
+test("blast radius in a session: an existing test file that does not finish here costs its own time once, and is not run again", async (t) => {
+	const code = (dir: string) => readFileSync(join(dir, "pkg/core.py"), "utf8");
+	const { session, faux, cwd, events, checks } = await harness(t, {
+		check: async (command, dir) => {
+			if (command.includes("tests/test_slow.py")) return summarize(null, "....", 90_000);
+			if (command.includes("tests/test_top.py")) return summarize(0, "1 passed in 0.01s", 1);
+			return code(dir).includes("x + 2") ? summarize(0, "1 passed in 0.01s", 1) : summarize(1, "assert base(1) == 3\n1 failed in 0.01s", 1);
+		},
+	});
+	files(cwd);
+	writeFileSync(join(cwd, "tests/test_slow.py"), "from pkg.core import mid\n\n\ndef test_mid():\n    assert mid(1) == 4\n");
+	faux.setResponses([
+		call("brief", BRIEF),
+		call("agenda", { op: "plan", items: ["base adds 2"] }),
+		call("read", { path: "pkg/core.py" }),
+		call("edit", { path: "pkg/core.py", edits: [{ oldText: "    return x + 1\n", newText: "    return x + 2\n" }] }),
+		call("edit", { path: "pkg/core.py", edits: [{ oldText: "    return mid(x) - 1\n", newText: "    return mid(x) - 3\n" }] }),
+		say("Done."),
+	]);
+	await session.prompt("Make base in pkg/core.py add 2 instead of 1");
+	await session.agent.waitForIdle();
+	assert.deepEqual(
+		events()
+			.filter((e) => e.event === "regressions")
+			.map((e) => [e.files, e.slow]),
+		[
+			[2, 1],
+			[1, 0],
+		],
+	);
+	assert.equal(checks.filter((c) => c.includes("tests/test_slow.py")).length, 1);
 });
 
 test("lookups in a session: a code search and the first read of a code file get the index's answer, once each", async (t) => {

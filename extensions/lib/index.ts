@@ -420,8 +420,12 @@ function hitOf(c: Chunk, score: number): Hit {
 	return { file: c.file, line: c.from ?? c.sym.line, end: c.to ?? c.sym.end, name: c.sym.parent ? `${c.sym.parent}.${c.sym.name}` : c.sym.name, kind: c.sym.kind, score: Number(score.toFixed(3)) };
 }
 
-/** How alike two definitions must be by meaning (cosine) to be named as similar code. */
-export const SIMILAR_MIN = 0.75;
+/**
+ * How alike two definitions must be by meaning (cosine) to be named as similar code. Measured on iceberg with
+ * Qwen3-Embedding-0.6B: twins score 0.84-0.88 (truncate_upper_bound_text_string and _binary_string;
+ * validate_partition_name and UpdateSpec._check_and_add_partition_name), loosely related code 0.65-0.78.
+ */
+export const SIMILAR_MIN = 0.8;
 
 /** The vector of definition `line` in `file` (its first chunk), when the index has one. */
 export function vectorOf(ws: string, index: CodeIndex, file: string, line: number): number[] | undefined {
