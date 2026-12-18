@@ -786,6 +786,8 @@ export default function piMicro(pi: ExtensionAPI) {
 		codeIndex = undefined;
 		indexStale = true;
 		vecLogged = false;
+		vecUnsaved = false;
+		vecSavedAt = 0;
 		localized = { goal: "", line: "" };
 		knowledge = readKnowledge(knowledgeFile);
 		log("session_start", { goal: state.goal.slice(0, 200), agenda: state.agenda.length, off: [...cfg.off] });
@@ -1250,6 +1252,18 @@ export default function piMicro(pi: ExtensionAPI) {
 	 */
 	let vecJob: Promise<void> | undefined;
 	let vecLogged = false;
+	let vecUnsaved = false;
+	let vecSavedAt = 0;
+	function saveWorkspaceVectors(): void {
+		if (!vecUnsaved || !codeIndex?.vectors) return;
+		try {
+			saveVectors(vectorsFile(indexFile), codeIndex.vectors);
+			vecUnsaved = false;
+			vecSavedAt = Date.now();
+		} catch {
+			/* a cache: losing it costs the next pass */
+		}
+	}
 	let vecAgain = false;
 	let vecFailedAt = 0;
 	function autoVectors(cwd: string): Promise<void> | undefined {
@@ -1270,13 +1284,11 @@ export default function piMicro(pi: ExtensionAPI) {
 				// The index may have been rebuilt meanwhile (an edit): the new one keeps these vectors.
 				if (codeIndex && codeIndex !== idx && idx.vectors) codeIndex.vectors = { ...idx.vectors, ...(codeIndex.vectors ?? {}) };
 				const vectors = Object.keys(idx.vectors ?? {}).length;
-				// The workspace's own vector index, next to its code index, after every complete pass that added vectors.
+				// The workspace's own vector index, next to its code index: saved after a complete pass that added vectors, at
+				// most once a minute (about 40 MB for a project of 9,000 definitions), and when the session ends.
 				if (ok && (stats.cached || stats.fetched)) {
-					try {
-						saveVectors(vectorsFile(indexFile), idx.vectors ?? {});
-					} catch {
-						/* a cache: losing it costs the next pass */
-					}
+					vecUnsaved = true;
+					if (Date.now() - vecSavedAt > 60_000) saveWorkspaceVectors();
 				}
 				if (!ok || stats.cached || stats.fetched || !vecLogged) {
 					vecLogged = true;
@@ -1297,6 +1309,7 @@ export default function piMicro(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async () => {
 		indexStop.abort();
+		saveWorkspaceVectors();
 	});
 
 	const queryVectors = new Map<string, number[]>();
