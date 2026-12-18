@@ -16,8 +16,7 @@
  * turn_end/agent_end handlers. Anything that must reach the model is therefore either put in
  * the context hook (pin) or a tool result (check outcome), or queued while the turn is still running.
  */
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, relative } from "node:path";
 import { complete, StringEnum, Type } from "@mariozechner/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
@@ -152,7 +151,7 @@ export const PLAIN_READER =
 
 let checkRunner: CheckRunner = sandboxRunner;
 /** The harness's own sandboxed commands (git checkpoints, the YAGNI audit). */
-let sandboxExec: Exec = (argv, cwd, opts) => runInSandbox({ workspace: cwd, readOnly: [] }, argv, opts);
+let sandboxExec: Exec = (argv, cwd, opts) => runInSandbox({ workspace: cwd, readOnly: opts?.readOnly ?? [] }, argv, opts);
 /** Tests run them on the host in a temp folder; returns the restore function. */
 export function useSandboxExec(e: Exec): () => void {
 	const prev = sandboxExec;
@@ -1234,21 +1233,17 @@ export default function piMicro(pi: ExtensionAPI) {
 			const files = Object.keys(idx.files);
 			if (idx.scip && scipStale(idx).length <= files.length / 10) return;
 			const stamps = Object.fromEntries(Object.entries(idx.files).map(([f, e]) => [f, stampOf(e)]));
-			const out = mkdtempSync(join(tmpdir(), "pim-scip-"));
-			try {
-				const r = await runScip(cwd, files, out, indexStop.signal, process.env, 10 * 60_000, true);
-				if (r.data && !indexStop.signal.aborted) {
-					codeIndex = { ...(await currentIndex(cwd, indexStop.signal)), scip: { ...r.data, stamps } };
-					try {
-						saveIndex(indexFile, codeIndex);
-					} catch {
-						/* the index is a cache */
-					}
+			// Session end aborts it: the sandbox container is killed, so it never keeps a finished session waiting.
+			const r = await runScip(cwd, files, sandboxExec, indexStop.signal, process.env, 10 * 60_000);
+			if (r.data && !indexStop.signal.aborted) {
+				codeIndex = { ...(await currentIndex(cwd, indexStop.signal)), scip: { ...r.data, stamps } };
+				try {
+					saveIndex(indexFile, codeIndex);
+				} catch {
+					/* the index is a cache */
 				}
-				log("index_scip", { auto: true, ms: Date.now() - t0, defs: Object.keys(r.data?.defs ?? {}).length, runs: r.runs });
-			} finally {
-				rmSync(out, { recursive: true, force: true });
 			}
+			log("index_scip", { auto: true, ms: Date.now() - t0, defs: Object.keys(r.data?.defs ?? {}).length, runs: r.runs });
 		})().catch((e) => log("index_scip_failed", { error: String(e).slice(0, 200) }));
 	}
 
@@ -1526,9 +1521,10 @@ export default function piMicro(pi: ExtensionAPI) {
 		indexFile = makeLocal(ctx.cwd);
 		let idx = await currentIndex(ctx.cwd, signal);
 		run.step = "exact call map";
-		const scip = await runScip(ctx.cwd, Object.keys(idx.files), join(ctx.cwd, ".pi-micro"), signal);
+		const stamps = Object.fromEntries(Object.entries(idx.files).map(([f, e]) => [f, stampOf(e)]));
+		const scip = await runScip(ctx.cwd, Object.keys(idx.files), sandboxExec, signal);
 		idx = await currentIndex(ctx.cwd, signal);
-		codeIndex = { ...idx, ...(scip.data ? { scip: scip.data } : {}) };
+		codeIndex = { ...idx, ...(scip.data ? { scip: { ...scip.data, stamps } } : {}) };
 		saveIndex(indexFile, codeIndex);
 		log("index_scip", { runs: scip.runs });
 		const todo = notesTodo(ctx.cwd, codeIndex);

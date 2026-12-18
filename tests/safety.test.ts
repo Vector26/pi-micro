@@ -14,7 +14,7 @@ import piMicro from "../extensions/pi-micro.ts";
 import { sandboxRunner, summarize } from "../extensions/lib/check.ts";
 import safety from "../extensions/safety.ts";
 import { classifyBash, classifyEdit, classifyRewrite, confirmPhrase, type FsInfo, impactScript, reasonProblem } from "../extensions/lib/danger.ts";
-import { bashLimit, dockerArgs, gitTraps, runInSandbox, sandboxOps, serviceMarkers, workspaceProblem } from "../extensions/lib/sandbox.ts";
+import { bashLimit, dockerArgs, gitTraps, offlineSelection, runInSandbox, sandboxOps, serviceMarkers, workspaceProblem } from "../extensions/lib/sandbox.ts";
 import { call, fakeUI, harness, say, seen } from "./helpers.ts";
 
 const DOCKER = spawnSync("docker", ["info"], { stdio: "ignore" }).status === 0;
@@ -179,16 +179,31 @@ test("sandbox: the markers a project declares for tests needing an outside servi
 	writeFileSync(join(ini, "tox.ini"), "[pytest]\nmarkers =\n    e2e: whole flow\n");
 	assert.deepEqual(serviceMarkers(ini), ["e2e", "online", "db"], "tox.ini is read before setup.cfg");
 	assert.deepEqual(serviceMarkers(mkdtempSync(join(tmpdir(), "pim-ws-"))), []);
-	assert.ok(dockerArgs({ workspace: ws, readOnly: [] }, "n", ws, ["true"], false, false, ["s3", "gcs"]).includes('PYTEST_ADDOPTS=-m "not (s3 or gcs)"'));
+	assert.equal(offlineSelection(ws), "not (s3 or integration or gcs)");
+	assert.ok(dockerArgs({ workspace: ws, readOnly: [] }, "n", ws, ["true"], false, false, "not (s3 or gcs)").includes('PYTEST_ADDOPTS=-m "not (s3 or gcs)"'));
+	// The project's own -m (in its addopts) is kept: PYTEST_ADDOPTS comes after it, and the last -m wins.
+	const own = (config: string) => {
+		const d = mkdtempSync(join(tmpdir(), "pim-ws-"));
+		writeFileSync(join(d, config.startsWith("[tool.pytest") ? "pyproject.toml" : "setup.cfg"), config);
+		return offlineSelection(d);
+	};
+	const marks = 'markers = ["slow: takes minutes", "db: needs a database server"]';
+	assert.equal(own(`[tool.pytest.ini_options]\naddopts = "-ra -m 'not slow' --strict-markers"\n${marks}\n`), "(not slow) and not (db)");
+	assert.equal(own(`[tool.pytest.ini_options]\naddopts = ["-m", "not slow", "-q"]\n${marks}\n`), "(not slow) and not (db)");
+	assert.equal(own(`[tool.pytest.ini_options]\naddopts = "-q"\n${marks}\n`), "not (db)");
+	assert.equal(own(`[tool:pytest]\naddopts = -q\n    -m "not slow"\nmarkers =\n    slow: takes minutes\n    db: needs a database server\n`), "(not slow) and not (db)");
+	assert.equal(dockerArgs({ workspace: ws, readOnly: [] }, "n", ws, ["true"], false, false, 'not "x"').find((a) => a.startsWith("PYTEST_ADDOPTS")), `PYTEST_ADDOPTS=-m 'not "x"'`);
 	assert.ok(!dockerArgs({ workspace: ws, readOnly: [] }, "n", ws, ["true"], false).some((a) => a.startsWith("PYTEST_ADDOPTS")));
 	assert.deepEqual([bashLimit(), bashLimit(0), bashLimit(5)], [600, 600, 5]);
+	const mem = (a: string[]) => a[a.indexOf("--memory") + 1];
+	assert.deepEqual([mem(dockerArgs({ workspace: ws, readOnly: [] }, "n", ws, ["true"], false)), mem(dockerArgs({ workspace: ws, readOnly: [] }, "n", ws, ["true"], false, false, undefined, "6g"))], ["2g", "6g"]);
 });
 
 test("sandbox: offline test runs leave the service tests out; a command that never ends is stopped and explained", needsDocker, async () => {
 	const ws = mkdtempSync(join(tmpdir(), "pim-ws-"));
 	mkdirSync(join(ws, "tests"));
-	writeFileSync(join(ws, "pyproject.toml"), '[tool.pytest.ini_options]\nmarkers = ["gcs: marks a test as requiring access to gcs compliant storage"]\n');
-	writeFileSync(join(ws, "tests/test_x.py"), "import time\n\nimport pytest\n\n\n@pytest.mark.gcs\ndef test_bucket():\n    time.sleep(600)\n\n\ndef test_ok():\n    assert True\n");
+	writeFileSync(join(ws, "pyproject.toml"), `[tool.pytest.ini_options]\naddopts = "-m 'not slow'"\nmarkers = ["slow: takes long", "gcs: marks a test as requiring access to gcs compliant storage"]\n`);
+	writeFileSync(join(ws, "tests/test_x.py"), "import time\n\nimport pytest\n\n\n@pytest.mark.gcs\ndef test_bucket():\n    time.sleep(600)\n\n\n@pytest.mark.slow\ndef test_slow():\n    time.sleep(600)\n\n\ndef test_ok():\n    assert True\n");
 	const bash = createBashToolDefinition(ws, { operations: sandboxOps({ workspace: ws, readOnly: [] }).bash });
 	const run = async (command: string, timeout?: number) => {
 		try {
@@ -200,7 +215,7 @@ test("sandbox: offline test runs leave the service tests out; a command that nev
 	};
 	const pytest = "python3 -m pytest -q -p no:cacheprovider tests/test_x.py";
 	const first = await run(pytest, 120);
-	assert.match(first, /1 passed, 1 deselected/);
+	assert.match(first, /1 passed, 2 deselected/, "the project's own `not slow` is kept");
 	assert.match(first, /Tests marked gcs need outside services/);
 	assert.doesNotMatch(await run(pytest, 120), /Tests marked/, "said once per workspace");
 	const t0 = Date.now();

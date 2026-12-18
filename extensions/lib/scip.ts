@@ -4,10 +4,10 @@
  * references are facts, not text matches. Read with a minimal protobuf decoder (no dependency): only the fields used.
  * Languages without an indexer on this machine keep the regex graph of lib/index.ts.
  */
-import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import type { Exec } from "./checkpoint.ts";
 
 /** Definitions and uses by SCIP symbol: "file:line" (1-based). */
 export interface ScipData {
@@ -192,20 +192,23 @@ export interface ScipRun {
 }
 
 /**
- * Runs every indexer whose language the project has, each writing <outDir>/<bin>.scip, and reads them.
- * Static analysis only (no project code runs); fails open per language.
+ * Runs every indexer whose language the project has and reads what each wrote. They run in the sandbox like the
+ * model's own commands (no network, no host environment, only the workspace writable): an indexer starts project
+ * files the model can write (scip-python asks the configured Python interpreter for its paths, scip-java runs the
+ * build). pi's own Node runs them (`#!/usr/bin/env node`); it and the indexer are mounted read-only. The output
+ * leaves the sandbox on stdout. Fails open per language.
  */
 export async function runScip(
 	ws: string,
 	files: string[],
-	outDir: string,
+	exec: Exec,
 	signal?: AbortSignal,
 	env: NodeJS.ProcessEnv = process.env,
 	timeoutMs = 30 * 60_000,
-	background = false,
 ): Promise<{ data?: ScipData; runs: ScipRun[] }> {
 	const runs: ScipRun[] = [];
 	let data: ScipData | undefined;
+	const node = dirname(process.execPath);
 	for (const ix of INDEXERS) {
 		if (!files.some((f) => ix.ext.test(f))) continue;
 		const bin = findBin(ix.bin, env);
@@ -213,20 +216,19 @@ export async function runScip(
 			runs.push({ lang: ix.lang, ok: false, note: `${ix.bin} not installed` });
 			continue;
 		}
-		const out = join(outDir, `${ix.bin}.scip`);
-		const code = await new Promise<number | null>((resolve) => {
-			const p = spawn(bin, ix.args(out), { cwd: ws, stdio: "ignore", signal, timeout: timeoutMs, env });
-			// In the background the indexer never keeps a finished session waiting.
-			if (background) p.unref();
-			p.on("error", () => resolve(-1));
-			p.on("close", (c) => resolve(c));
-		});
-		if (code !== 0 || !existsSync(out)) {
-			runs.push({ lang: ix.lang, ok: false, note: `${ix.bin} failed (exit ${code})` });
+		if (signal?.aborted) break;
+		const out = `/tmp/pim-${process.pid}-${ix.bin}.scip`;
+		const readOnly = [...new Set([node, toolsDir(env), dirname(realpathSync(bin))])];
+		// pyiceberg's index peaks at 2.7 GB: the sandbox's usual 2 GB caps Node's heap near 1 GB, out of memory. Node on
+		// a large host allows about 4 GB by default; this allows 5.
+		const script = 'export PATH="$1:$PATH" NODE_OPTIONS="--max-old-space-size=5120"; out=$2; shift 2; "$@" >&2 && cat "$out"; rc=$?; rm -f "$out"; exit $rc';
+		const r = await exec(["bash", "-c", script, "_", node, out, bin, ...ix.args(out)], ws, { timeoutMs, signal, readOnly, memory: "6g" });
+		if (r.code !== 0 || !r.stdout.length) {
+			runs.push({ lang: ix.lang, ok: false, note: `${ix.bin} failed (exit ${r.code})` });
 			continue;
 		}
 		try {
-			data = readScip(readFileSync(out), data);
+			data = readScip(r.stdout, data);
 			runs.push({ lang: ix.lang, ok: true, note: ix.bin });
 		} catch (e) {
 			runs.push({ lang: ix.lang, ok: false, note: `${ix.bin}: unreadable output (${String(e).slice(0, 80)})` });

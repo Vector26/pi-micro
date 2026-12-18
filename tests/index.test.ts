@@ -1,13 +1,18 @@
 /** The code index: graph lookups, BM25 ranking, incremental rebuilds, optional vectors, and its use in a session. */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
 import { buildIndex, defsOf, embedCacheFile, embedChunks, enclosing, fileGraph, hitLine, indexPath, loadIndex, localize, makeLocal, noteParts, notesTodo, parseNotes, related, saveIndex, scipStale, searchIndex, stampOf, symbolsOf, usesOf, words } from "../extensions/lib/index.ts";
-import { readScip, symbolName, symbolsNamed } from "../extensions/lib/scip.ts";
-import { call, harness, say, seen, until } from "./helpers.ts";
+import type { Exec } from "../extensions/lib/checkpoint.ts";
+import { runInSandbox } from "../extensions/lib/sandbox.ts";
+import { readScip, runScip, symbolName, symbolsNamed } from "../extensions/lib/scip.ts";
+import { call, harness, hostExec, say, seen, until } from "./helpers.ts";
+
+const DOCKER = spawnSync("docker", ["info"], { stdio: "ignore" }).status === 0;
 
 const JAVA = `package org.example;
 
@@ -281,7 +286,9 @@ test("index exact (SCIP): definitions and uses decoded; refs and callers are the
 	assert.deepEqual(symbolName("scip-java maven g 1 org/example/Foo#bar(+1)."), { name: "bar", parent: "Foo" });
 	assert.deepEqual(symbolsNamed({ defs: { [SEL]: "a:1", [`${SEL.slice(0, -1)}(ids)`]: "a:2" }, uses: {} }, "Schema.select"), [SEL]);
 	const ws = project();
-	const index = { ...buildIndex(ws).index, scip: data };
+	const built = buildIndex(ws).index;
+	// Stamped as pi-micro saves it: data without stamps may be older than the files, so it counts as stale.
+	const index = { ...built, scip: { ...data, stamps: Object.fromEntries(Object.entries(built.files).map(([f, e]) => [f, stampOf(e)])) } };
 	assert.deepEqual(usesOf(ws, index, "Schema.select", true), ["pkg/schema.py:11: return self.select(ids)"]);
 	assert.deepEqual(usesOf(ws, index, "Query.select"), [], "Query.select is defined but never used");
 	assert.ok(fileGraph(index).get("pkg/schema.py"), "the graph comes from SCIP when present");
@@ -314,6 +321,24 @@ test("/index (headless): the model describes each source file once, saved signed
 	await session.prompt("/index", {});
 	assert.equal(asked.length, 2);
 	assert.ok(events().filter((e) => e.event === "index_notes").at(-1)?.described === 0);
+});
+
+test("/index (headless): the exact call map is saved with the stamp of each file it read, so it counts as fresh", async (t) => {
+	const indexDir = mkdtempSync(join(tmpdir(), "pim-ixd-"));
+	const tools = mkdtempSync(join(tmpdir(), "pim-tools-"));
+	mkdirSync(join(tools, "node_modules/.bin"), { recursive: true });
+	writeFileSync(join(tools, "fixture.scip"), selectScip());
+	writeFileSync(join(tools, "node_modules/.bin/scip-python"), `#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ "$1" = "--output" ]; then cp "${join(tools, "fixture.scip")}" "$2"; fi\n  shift\ndone\n`);
+	chmodSync(join(tools, "node_modules/.bin/scip-python"), 0o755);
+	const { session, faux, cwd } = await harness(t, { env: { PI_MICRO_INDEX_DIR: indexDir, PI_MICRO_TOOLS_DIR: tools } });
+	mkdirSync(join(cwd, "pkg"));
+	writeFileSync(join(cwd, "pkg/schema.py"), PY);
+	faux.setResponses([say("FILE: Table schema helpers.\nselect: picks columns by id")]);
+	await session.prompt("/index", {});
+	const saved = loadIndex(join(cwd, ".pi-micro/index.json"), { ...process.env, PI_MICRO_INDEX_DIR: indexDir });
+	assert.equal(saved?.scip?.defs[SEL_SYM], "pkg/schema.py:6");
+	assert.ok(saved?.scip?.stamps?.["pkg/schema.py"], "with the stamp of each file the indexer read");
+	assert.deepEqual(scipStale(saved as never), [], "so it counts as fresh until a file changes");
 });
 
 const SEL_SYM = "scip-python python project 0.1 `pkg.schema`/Schema#select().";
@@ -363,6 +388,44 @@ test("index exact (SCIP): the call map builds itself in the background on a requ
 	assert.ok(saved?.scip?.stamps?.["pkg/schema.py"], "with the stamp of each file it read");
 	assert.deepEqual(usesOf(cwd, saved as never, "Schema.select", true), ["pkg/schema.py:11: return self.select(ids)"]);
 	assert.ok(!readFileSync(fake, "utf8").includes("rm "), "fixture sanity");
+});
+
+test("index exact (SCIP): without stamps every file counts as changed; files SCIP did not cover keep their name links", () => {
+	const ws = mkdtempSync(join(tmpdir(), "pim-ix-"));
+	mkdirSync(join(ws, "pkg"));
+	mkdirSync(join(ws, "web"));
+	writeFileSync(join(ws, "pkg/schema.py"), PY);
+	writeFileSync(join(ws, "web/util.ts"), "export function helper(x: number) {\n  return x + 1;\n}\n");
+	writeFileSync(join(ws, "web/api.ts"), 'import { helper } from "./util";\n\nexport function handle(n: number) {\n  return helper(n);\n}\n');
+	const built = buildIndex(ws).index;
+	assert.deepEqual(scipStale({ ...built, scip: readScip(selectScip()) }).sort(), Object.keys(built.files).sort(), "saved by an older /index: no stamps");
+	assert.deepEqual(scipStale(built), [], "no SCIP at all: nothing to be stale");
+	const stamped = { ...built, scip: { ...readScip(selectScip()), stamps: Object.fromEntries(Object.entries(built.files).map(([f, e]) => [f, stampOf(e)])) } };
+	assert.deepEqual(scipStale(stamped), []);
+	assert.deepEqual([...(fileGraph(stamped).get("web/api.ts") ?? [])], ["web/util.ts"], "no TypeScript indexer here: its links come from names");
+});
+
+test("index exact (SCIP): the indexer runs in the sandbox, never on the host", { skip: DOCKER ? false : "docker unavailable" }, async () => {
+	const tools = mkdtempSync(join(tmpdir(), "pim-tools-"));
+	mkdirSync(join(tools, "node_modules/.bin"), { recursive: true });
+	const fixture = join(tools, "fixture.scip");
+	writeFileSync(fixture, selectScip());
+	const host = mkdtempSync(join(tmpdir(), "pim-host-"));
+	writeFileSync(join(host, "seen"), "");
+	const fake = join(tools, "node_modules/.bin/scip-python");
+	// Writes its output only where this host-only file is out of sight: proof that it ran in the sandbox.
+	writeFileSync(fake, `#!/bin/sh\n[ -e "${join(host, "seen")}" ] && exit 9\nwhile [ $# -gt 0 ]; do\n  if [ "$1" = "--output" ]; then cp "${fixture}" "$2"; fi\n  shift\ndone\n`);
+	chmodSync(fake, 0o755);
+	const ws = mkdtempSync(join(tmpdir(), "pim-ws-"));
+	mkdirSync(join(ws, "pkg"));
+	writeFileSync(join(ws, "pkg/schema.py"), PY);
+	const env = { ...process.env, PI_MICRO_TOOLS_DIR: tools };
+	const exec: Exec = (argv, cwd, o) => runInSandbox({ workspace: cwd, readOnly: o?.readOnly ?? [] }, argv, o);
+	const r = await runScip(ws, ["pkg/schema.py"], exec, undefined, env);
+	assert.deepEqual(r.runs, [{ lang: "Python", ok: true, note: "scip-python" }]);
+	assert.equal(r.data?.defs[SEL_SYM], "pkg/schema.py:6");
+	const onHost = await runScip(ws, ["pkg/schema.py"], hostExec(), undefined, env);
+	assert.equal(onHost.runs[0].ok, false, "the same indexer on the host sees the file and stops: the check above is real");
 });
 
 test("index (headless): the meaning search builds in the background; «where to look» uses it for a request that shares no word with the code", async (t) => {

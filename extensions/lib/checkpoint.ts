@@ -11,7 +11,7 @@ import type { RunResult } from "./sandbox.ts";
 
 export const CHECKPOINT_REF = "refs/pi-micro/checkpoints";
 
-export type Exec = (argv: string[], cwd: string, opts?: { timeoutMs?: number }) => Promise<RunResult>;
+export type Exec = (argv: string[], cwd: string, opts?: { timeoutMs?: number; signal?: AbortSignal; readOnly?: string[]; memory?: string }) => Promise<RunResult>;
 
 export type CheckpointMode = { mode: "repo" | "init" } | { mode: "off"; why: string };
 

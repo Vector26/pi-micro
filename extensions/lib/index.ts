@@ -624,7 +624,8 @@ export function stampOf(e: FileEntry): string {
 /** Files changed (or added) since the SCIP indexer read them: its line numbers there are out of date. */
 export function scipStale(index: CodeIndex): string[] {
 	const stamps = index.scip?.stamps;
-	if (!stamps) return [];
+	// Without stamps nothing says what SCIP read: every file counts as changed since (read again by name, rebuilt).
+	if (!stamps) return index.scip ? Object.keys(index.files) : [];
 	return Object.entries(index.files)
 		.filter(([f, e]) => stamps[f] !== stampOf(e))
 		.map(([f]) => f);
@@ -718,8 +719,10 @@ function exactUses(ws: string, index: CodeIndex, name: string, scope: "all" | "t
 const graphs = new WeakMap<CodeIndex, Map<string, Set<string>>>();
 
 /**
- * File-level graph, file -> the project files it uses: from SCIP when /index ran it (exact), else from the imports it
- * names and the calls whose name is defined in at most two files (common names such as get would link everything).
+ * File-level graph, file -> the project files it uses: from SCIP where it read the file (exact), else from the imports
+ * the file names and the calls whose name is defined in at most two files (common names such as get would link
+ * everything). Files SCIP did not cover (a language without an installed indexer) or that changed since it ran get
+ * the second kind of edges too.
  */
 export function fileGraph(index: CodeIndex): Map<string, Set<string>> {
 	let g = graphs.get(index);
@@ -728,18 +731,28 @@ export function fileGraph(index: CodeIndex): Map<string, Set<string>> {
 	const add = (from: string, to: string) => {
 		if (from !== to && g?.has(from) && g.has(to)) g.get(from)?.add(to);
 	};
+	let byName: Set<string> | undefined;
 	if (index.scip) {
+		const covered = new Set<string>();
 		for (const [sym, uses] of Object.entries(index.scip.uses)) {
 			const def = index.scip.defs[sym];
 			if (!def) continue;
 			const to = def.slice(0, def.lastIndexOf(":"));
-			for (const u of uses) add(u.slice(0, u.lastIndexOf(":")), to);
+			covered.add(to);
+			for (const u of uses) {
+				covered.add(u.slice(0, u.lastIndexOf(":")));
+				add(u.slice(0, u.lastIndexOf(":")), to);
+			}
 		}
-	} else {
+		const stale = new Set(scipStale(index));
+		byName = new Set(Object.keys(index.files).filter((f) => !covered.has(f) || stale.has(f)));
+	}
+	if (!byName || byName.size) {
 		const definedIn = new Map<string, string[]>();
 		for (const [f, e] of Object.entries(index.files)) for (const s of e.syms) if (!s.parent) definedIn.set(s.name, [...(definedIn.get(s.name) ?? []), f]);
 		const files = Object.keys(index.files);
 		for (const [f, e] of Object.entries(index.files)) {
+			if (byName && !byName.has(f)) continue;
 			for (const imp of e.imports) {
 				const base = f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : "";
 				const rel = imp.startsWith(".") ? `${base}/${imp.replace(/^\.+/, "").replaceAll(".", "/")}`.replace(/^\//, "") : imp.replaceAll(".", "/");

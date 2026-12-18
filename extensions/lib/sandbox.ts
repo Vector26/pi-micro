@@ -37,7 +37,7 @@ function etcJava(): string[] {
 }
 
 /** The docker argv for one sandboxed command. Pure: everything is decided here, testable. */
-export function dockerArgs(spec: SandboxSpec, name: string, cwd: string, argv: string[], interactive: boolean, network = false, markers: string[] = []): string[] {
+export function dockerArgs(spec: SandboxSpec, name: string, cwd: string, argv: string[], interactive: boolean, network = false, select?: string, memory = "2g"): string[] {
 	const { uid, gid } = userInfo();
 	const pyUser = join(homedir(), ".local/lib/python3.12/site-packages");
 	const mounts: string[] = ["--mount", "type=bind,src=/usr,dst=/usr,readonly"];
@@ -53,7 +53,7 @@ export function dockerArgs(spec: SandboxSpec, name: string, cwd: string, argv: s
 		"run", "--rm", ...(interactive ? ["-i"] : []), "--name", name,
 		// Network only for the harness's own approved git clone (lib/fetch.ts), never for the model's commands.
 		"--network", network ? "bridge" : "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-		"--user", `${uid}:${gid}`, "--pids-limit", "256", "--memory", "2g", "--cpus", "4", "--log-driver", "none",
+		"--user", `${uid}:${gid}`, "--pids-limit", "256", "--memory", memory, "--cpus", "4", "--log-driver", "none",
 		// /tmp allows running files (docker mounts it noexec by default): `go test` runs its test binaries from there
 		// and Maven loads a native library from it; the workspace already allows that, so nothing is lost.
 		"--tmpfs", "/tmp:rw,exec,size=512m,mode=1777", "--tmpfs", "/run:rw,size=8m",
@@ -62,8 +62,8 @@ export function dockerArgs(spec: SandboxSpec, name: string, cwd: string, argv: s
 		"-e", "HOME=/tmp", "-e", "PATH=/usr/local/bin:/usr/bin:/bin", "-e", "LANG=C.UTF-8",
 		"-e", "PYTHONPATH=/opt/pyuser", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "TERM=dumb",
 		"-e", "GIT_AUTHOR_NAME=pi-micro", "-e", "GIT_AUTHOR_EMAIL=pi-micro@sandbox", "-e", "GIT_COMMITTER_NAME=pi-micro", "-e", "GIT_COMMITTER_EMAIL=pi-micro@sandbox",
-		// Every pytest run leaves out the tests the project marks as needing an outside service (an explicit -m still wins).
-		...(markers.length ? ["-e", `PYTEST_ADDOPTS=-m "not (${markers.join(" or ")})"`] : []),
+		// Every pytest run leaves out the tests the project marks as needing an outside service (see offlineSelection).
+		...(select ? ["-e", `PYTEST_ADDOPTS=-m ${select.includes('"') ? `'${select}'` : `"${select}"`}`] : []),
 		IMAGE, ...argv,
 	];
 }
@@ -78,16 +78,81 @@ const SERVICE_NAME = /^(?:integration\w*|e2e|network|internet|online)$/i;
  */
 export function serviceMarkers(workspace: string): string[] {
 	const found = new Set<string>();
-	for (const f of ["pyproject.toml", "pytest.ini", "tox.ini", "setup.cfg"]) {
-		let text: string;
-		try {
-			text = readFileSync(join(workspace, f), "utf8");
-		} catch {
-			continue;
-		}
+	for (const text of pytestConfigs(workspace)) {
 		for (const [name, about] of declaredMarkers(text)) if (SERVICE_NAME.test(name) || NEEDS_SERVICE.test(about)) found.add(name);
 	}
 	return [...found];
+}
+
+function pytestConfigs(workspace: string): string[] {
+	const out: string[] = [];
+	for (const f of ["pyproject.toml", "pytest.ini", "tox.ini", "setup.cfg"]) {
+		try {
+			out.push(readFileSync(join(workspace, f), "utf8"));
+		} catch {
+			/* not there */
+		}
+	}
+	return out;
+}
+
+/**
+ * The -m of every pytest run in the sandbox: not the service tests, and still the project's own -m from its addopts.
+ * pytest reads the config's addopts, then PYTEST_ADDOPTS, then the command line, and the last -m wins: so the project's
+ * selection (say `-m "not slow"`) is kept by repeating it here, and an -m typed in the command still wins.
+ */
+export function offlineSelection(workspace: string): string | undefined {
+	const markers = serviceMarkers(workspace);
+	if (!markers.length) return undefined;
+	const ours = `not (${markers.join(" or ")})`;
+	const theirs = pytestConfigs(workspace).map(addoptsMark).find(Boolean);
+	return theirs ? `(${theirs}) and ${ours}` : ours;
+}
+
+/** The -m expression in a pytest config's addopts (a TOML string or list, or an INI value with indented lines). */
+function addoptsMark(text: string): string | undefined {
+	const m = /^\s*addopts\s*=\s*(.*(?:\n[ \t]+\S.*)*)/m.exec(text);
+	if (!m) return undefined;
+	const value = m[1].trim();
+	const args = value.startsWith("[")
+		? [...value.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g)].map((q) => q[1] ?? q[2])
+		: shellWords(/^"(?:[^"\\]|\\.)*"$|^'[^']*'$/.test(value) ? value.slice(1, -1) : value);
+	for (let i = 0; i < args.length; i++) {
+		if (args[i] === "-m" && i + 1 < args.length) return args[i + 1];
+		if (/^-m[^-]/.test(args[i])) return args[i].slice(2);
+	}
+	return undefined;
+}
+
+/** Words of a command line the way a shell splits them: quotes group, backslash escapes. */
+function shellWords(s: string): string[] {
+	const out: string[] = [];
+	let cur = "";
+	let word = false;
+	let quote = "";
+	for (let i = 0; i < s.length; i++) {
+		const c = s[i];
+		if (quote) {
+			if (c === quote) quote = "";
+			else if (c === "\\" && quote === '"' && i + 1 < s.length) cur += s[++i];
+			else cur += c;
+		} else if (c === "'" || c === '"') {
+			quote = c;
+			word = true;
+		} else if (c === "\\" && i + 1 < s.length) {
+			cur += s[++i];
+			word = true;
+		} else if (/\s/.test(c)) {
+			if (word) out.push(cur);
+			cur = "";
+			word = false;
+		} else {
+			cur += c;
+			word = true;
+		}
+	}
+	if (word) out.push(cur);
+	return out;
 }
 
 /** [name, description] of each marker a pytest config declares: TOML `markers = ["name: about", ...]`, or INI `markers =` with one per indented line. */
@@ -208,12 +273,12 @@ let seq = 0;
 export function runInSandbox(
 	spec: SandboxSpec,
 	argv: string[],
-	opts: { cwd?: string; stdin?: string | Buffer; signal?: AbortSignal; timeoutMs?: number; onData?: (d: Buffer) => void; network?: boolean } = {},
+	opts: { cwd?: string; stdin?: string | Buffer; signal?: AbortSignal; timeoutMs?: number; onData?: (d: Buffer) => void; network?: boolean; memory?: string } = {},
 ): Promise<RunResult> {
 	ensureImage();
 	const cwd = opts.cwd && insideSandbox(spec, opts.cwd) ? opts.cwd : spec.workspace;
 	const name = `pi-micro-${process.pid}-${Date.now().toString(36)}-${++seq}`;
-	const child = spawn("docker", dockerArgs(spec, name, cwd, argv, opts.stdin !== undefined, opts.network, serviceMarkers(spec.workspace)), { stdio: ["pipe", "pipe", "pipe"] });
+	const child = spawn("docker", dockerArgs(spec, name, cwd, argv, opts.stdin !== undefined, opts.network, offlineSelection(spec.workspace), opts.memory), { stdio: ["pipe", "pipe", "pipe"] });
 	const out: Buffer[] = [];
 	let err = "";
 	let killed = false;
