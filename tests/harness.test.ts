@@ -633,3 +633,23 @@ test("finish: a «still uses» line is closed by a test run, not a claim; it nam
 	assert.equal(events().filter((e) => e.event === "finish_evidence").length, 1);
 	assert.equal(faux.getPendingResponseCount(), 0, "asked once: then the answer stands");
 });
+
+test("gate: before the brief a blocked write is shown how to try the code without a file, and repeats are counted (seen live: iceberg-4701 dev, 39 blocks)", async (t) => {
+	const { session, faux } = await harness(t);
+	const views: string[] = [];
+	const step = (fn: () => unknown) => ((ctx: Context) => (views.push(seen(ctx)), fn())) as never;
+	faux.setResponses([
+		step(() => call("bash", { command: "cat <<'EOF' > repro.py\nprint(1)\nEOF" })),
+		step(() => call("bash", { command: "printf 'print(1)\\n' > repro.py" })),
+		step(() => call("bash", { command: "echo 'print(1)' > repro.py" })),
+		step(() => call("bash", { command: "python3 - <<'EOF'\nprint(40 + 2)\nEOF" })),
+		step(() => say("The bug reproduces.")),
+	]);
+	await session.prompt("Fix the bug in calc.py where add subtracts");
+	await session.agent.waitForIdle();
+	assert.match(views[1], /Nothing can change yet\. UNDERSTAND[\s\S]*feed it to the interpreter instead of writing a file: `python3 - <<'EOF'` … `EOF`/);
+	assert.doesNotMatch(views[2], /blocked \d+ times/);
+	assert.match(views[3], /Nothing can change yet \(blocked 3 times now/);
+	assert.match(views[4], /\b42\b/, "code fed to the interpreter runs before the brief");
+	assert.equal(existsSync(join(session.sessionManager.getCwd(), "repro.py")), false);
+});

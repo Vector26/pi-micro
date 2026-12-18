@@ -16,8 +16,8 @@
  * turn_end/agent_end handlers. Anything that must reach the model is therefore either put in
  * the context hook (pin) or a tool result (check outcome), or queued while the turn is still running.
  */
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, join, relative } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, extname, join, relative } from "node:path";
 import { complete, StringEnum, Type } from "@mariozechner/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { convertToLlm, estimateTokens, serializeConversation } from "@mariozechner/pi-coding-agent";
@@ -292,6 +292,8 @@ export default function piMicro(pi: ExtensionAPI) {
 	let unrunNudges = 0; // follow-ups for calls that did not run, since the last real one
 	/** This request tried to change files before the brief: it is a build request, not a question. */
 	let wantedChange = false;
+	/** Changes blocked before the brief and the plan, since the last brief: a model that keeps trying is told the count. */
+	let earlyBlocks = 0;
 	let checking: Promise<unknown> = Promise.resolve();
 	// rollback (circuit breaker): the last checkpoint, and how the current step has been failing
 	let lastSha = "";
@@ -695,6 +697,7 @@ export default function piMicro(pi: ExtensionAPI) {
 		lastCheck = undefined;
 		hasTests = false;
 		reviewed = false;
+		earlyBlocks = 0;
 		redStreak = 0;
 		sameFail = 0;
 		lastSig = "";
@@ -1902,6 +1905,17 @@ export default function piMicro(pi: ExtensionAPI) {
 		return ` You cannot ${tool} yet: edit and write are switched off until your ${unlock}. Then ${tool} works.`;
 	}
 
+	/**
+	 * How to try code before anything may change: feed it to the interpreter, no file written. Seen live (iceberg-4701,
+	 * dev): the model wanted a reproduction script before the brief and tried cat, printf and echo into a file 39 times.
+	 */
+	function tryWithoutFile(cwd: string, tool: string, input: Record<string, unknown>): string {
+		const targets = tool === "bash" ? writeTargets(String(input.command ?? "")) : [String(input.path ?? "")];
+		const ext = extname(targets.find((t) => isCodePath(t)) ?? "");
+		const run = /^\.[cm]?js$/.test(ext) ? "node -" : ext === ".sh" ? "bash -s" : ext === ".rb" ? "ruby -" : existsSync(join(cwd, ".venv/bin/python")) ? ".venv/bin/python -" : "python3 -";
+		return ` To try code now, feed it to the interpreter instead of writing a file: \`${run} <<'EOF'\` … \`EOF\` (nothing is written, so it is allowed).`;
+	}
+
 	/** Code files (not tests) a call would change; [] when it changes none or only tests. */
 	function codeTargets(tool: string, input: Record<string, unknown>): string[] {
 		const paths = tool === "write" || tool === "edit" ? [String(input.path ?? "")] : tool === "bash" ? writeTargets(String(input.command ?? "")) : [];
@@ -1917,7 +1931,9 @@ export default function piMicro(pi: ExtensionAPI) {
 		let reason = "";
 		if (changes && now === "understand") wantedChange = true;
 		if (changes && (now === "understand" || now === "plan")) {
-			reason = `[pi-micro gate] Nothing can change yet. ${phaseLine(now, state, facts(), ctx.hasUI)} Reading files and read-only commands are allowed.`;
+			earlyBlocks++;
+			const again = earlyBlocks > 2 ? ` (blocked ${earlyBlocks} times now: no command can write before that, whichever way it writes)` : "";
+			reason = `[pi-micro gate] Nothing can change yet${again}. ${phaseLine(now, state, facts(), ctx.hasUI)} Reading files and read-only commands are allowed.${tryWithoutFile(ctx.cwd, event.toolName, input)}`;
 		} else if (changes && now === "test" && gates.testBlocks < TEST_BLOCKS) {
 			const code = codeTargets(event.toolName, input);
 			if (code.length) {
