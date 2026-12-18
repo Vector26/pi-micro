@@ -229,7 +229,7 @@ export function symbolsOf(text: string, path: string): Sym[] {
 			const end = blockEnd(lines, n, false);
 			out.push({ name: m[1], kind: "class", line: n, end, ...(parent ? { parent } : {}) });
 			stack.push({ name: m[1], end });
-		} else if ((m = /\bfunction\s*\*?\s*([\w$]+)\s*(?:<[^>]*>)?\s*\(/.exec(l) ?? RUST_FN.exec(l) ?? /^func\s+(\w+)\s*[[(]/.exec(l) ?? JAVA_METHOD.exec(l) ?? (js && parent ? JS_METHOD.exec(l) : null))) {
+		} else if ((m = /\bfunction\b\s*\*?\s*([\w$]+)\s*(?:<[^>]*>)?\s*\(/.exec(l) ?? RUST_FN.exec(l) ?? /^func\s+(\w+)\s*[[(]/.exec(l) ?? JAVA_METHOD.exec(l) ?? (js && parent ? JS_METHOD.exec(l) : null))) {
 			if (KEYWORDS.has(m[1]) || /^\s*(return|new|throw|else)\b/.test(l)) return;
 			out.push({ name: m[1], kind: parent ? "method" : "function", line: n, end: blockEnd(lines, n, false), ...(parent ? { parent } : {}) });
 		}

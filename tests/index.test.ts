@@ -520,3 +520,14 @@ test("index: definitions in Go, JavaScript/TypeScript, Ruby and Rust, with the t
 		["main", "function", "", 10, 10],
 	]);
 });
+
+test("symbolsOf: a call whose name starts with «function» is not a definition (function_name( read as a def of _name)", () => {
+	assert.deepEqual(
+		symbolsOf("def run():\n    return function_name(1) + functional(2)\n", "a.py").map((x) => x.name),
+		["run"],
+	);
+	assert.deepEqual(
+		symbolsOf("function* gen() {}\nfunction*gen2() {}\nconst x = function_table(1);\nfunction id<T>(v: T) { return v; }\n", "a.ts").map((x) => x.name),
+		["gen", "gen2", "id"],
+	);
+});
