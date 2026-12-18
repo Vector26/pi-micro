@@ -25,7 +25,7 @@ import { type ScipData, symbolsNamed } from "./scip.ts";
 
 export interface Sym {
 	name: string;
-	kind: "class" | "function" | "method";
+	kind: "class" | "function" | "method" | "module";
 	line: number;
 	end: number;
 	parent?: string;
@@ -274,11 +274,43 @@ export interface Chunk {
 	file: string;
 	sym: Sym;
 	key: string;
+	/** A window over a long definition: its first and last line. */
+	from?: number;
+	to?: number;
+	/** The file's top-level chunk: the line ranges of its definitions, left out of it. */
+	skip?: [number, number][];
 }
 
-/** One chunk per definition (methods inside classes too; a class chunk is its header, not its whole body). */
+/** Lines per window over a long definition, the step between windows, and what counts as long. */
+const WINDOW = 40;
+const STEP = 32;
+const LONG = 48;
+
+function moduleName(file: string): string {
+	const parts = file.replace(/\.[^./]+$/, "").split("/");
+	const last = parts.pop() ?? file;
+	return (last === "__init__" || last === "index") && parts.length ? (parts.pop() ?? last) : last;
+}
+
+/**
+ * The searchable pieces of the code, so every line of the project can be found by its words and its meaning: one per
+ * definition (methods inside classes too; a class's is its header), a long function also in overlapping windows over its
+ * whole body, and one per file for its top-level code (imports, constants, module docstring).
+ */
 export function chunks(index: CodeIndex): Chunk[] {
-	return Object.entries(index.files).flatMap(([file, e]) => e.syms.map((sym) => ({ file, sym, key: `${file}:${sym.line}` })));
+	return Object.entries(index.files).flatMap(([file, e]) => {
+		const top = e.syms.filter((s) => !s.parent).map((s) => [s.line, s.end] as [number, number]);
+		const out: Chunk[] = [{ file, sym: { name: moduleName(file), kind: "module", line: 1, end: 1 }, key: `${file}:module`, skip: top }];
+		for (const sym of e.syms) {
+			out.push({ file, sym, key: `${file}:${sym.line}` });
+			if (sym.kind === "class" || sym.end - sym.line + 1 <= LONG) continue;
+			for (let from = sym.line + STEP; from <= sym.end; from += STEP) {
+				out.push({ file, sym, key: `${file}:${sym.line}@${from}`, from, to: Math.min(sym.end, from + WINDOW - 1) });
+				if (from + WINDOW - 1 >= sym.end) break;
+			}
+		}
+		return out;
+	});
 }
 
 function chunkText(ws: string, c: Chunk, cache: Map<string, string[]>, notes?: Record<string, FileNotes>): string {
@@ -291,8 +323,16 @@ function chunkText(ws: string, c: Chunk, cache: Map<string, string[]>, notes?: R
 		}
 		cache.set(c.file, lines);
 	}
-	const end = c.sym.kind === "class" ? Math.min(c.sym.end, c.sym.line + 15) : Math.min(c.sym.end, c.sym.line + 200);
 	const n = notes?.[c.file];
+	if (c.sym.kind === "module") {
+		const inside = (k: number) => (c.skip ?? []).some(([a, b]) => k >= a && k <= b);
+		const top = lines.filter((l, i) => l.trim() && !inside(i + 1)).slice(0, 60);
+		if (!top.length) return "";
+		return `${c.file} (top level)${n ? `\n${n.about}` : ""}\n${top.join("\n")}`;
+	}
+	if (c.from && c.to) return `${c.file} ${c.sym.parent ?? ""} ${c.sym.name} (lines ${c.from}-${c.to})\n${lines.slice(c.from - 1, c.to).join("\n")}`;
+	// A definition's own chunk is as it always was (so cached vectors still match): its windows cover the rest of a long one.
+	const end = c.sym.kind === "class" ? Math.min(c.sym.end, c.sym.line + 15) : Math.min(c.sym.end, c.sym.line + 200);
 	const note = n ? `\n${n.about}\n${n.defs[c.sym.parent ? `${c.sym.parent}.${c.sym.name}` : c.sym.name] ?? ""}` : "";
 	return `${c.file} ${c.sym.parent ?? ""} ${c.sym.name}${note}\n${lines.slice(c.sym.line - 1, end).join("\n")}`;
 }
@@ -307,23 +347,27 @@ export interface Hit {
 }
 
 /** BM25 over the definitions (+ vectors when given), best first. */
-const tokenized = new WeakMap<CodeIndex, { all: Chunk[]; docs: string[][]; texts: string[] }>();
+const tokenized = new WeakMap<CodeIndex, { all: Chunk[]; docs: string[][]; texts: string[]; hashes: string[] }>();
 
 /** The index's chunks with their words, computed once per index object (a rebuilt index is a new object). */
 function corpus(ws: string, index: CodeIndex) {
 	let c = tokenized.get(index);
 	if (!c) {
-		const all = chunks(index);
 		const cache = new Map<string, string[]>();
-		const texts = all.map((x) => chunkText(ws, x, cache, index.notes));
-		c = { all, texts, docs: texts.map(words) };
+		// A file whose every line is in a definition has no top-level chunk.
+		const pairs = chunks(index)
+			.map((x) => [x, chunkText(ws, x, cache, index.notes)] as const)
+			.filter(([, t]) => t);
+		const all = pairs.map(([x]) => x);
+		const texts = pairs.map(([, t]) => t);
+		c = { all, texts, docs: texts.map(words), hashes: texts.map((t) => chunkHash(t.slice(0, 2000))) };
 		tokenized.set(index, c);
 	}
 	return c;
 }
 
 export function searchIndex(ws: string, index: CodeIndex, query: string, k = 8, queryVector?: number[], only?: "code" | "tests"): Hit[] {
-	const { all, docs, texts } = corpus(ws, index);
+	const { all, docs, hashes } = corpus(ws, index);
 	const keep = (i: number) => !only || isTestPath(all[i].file) === (only === "tests");
 	const q = [...new Set(words(query))];
 	if (!q.length || !docs.length) return [];
@@ -349,7 +393,7 @@ export function searchIndex(ws: string, index: CodeIndex, query: string, k = 8, 
 	if (queryVector && index.vectors) {
 		// Reciprocal rank fusion of the lexical and the vector ranking.
 		const cos = all.map((_c, i) => {
-			const v = index.vectors?.[chunkHash(texts[i].slice(0, 2000))];
+			const v = index.vectors?.[hashes[i]];
 			return [i, v && keep(i) ? cosine(queryVector, v) : -1] as const;
 		});
 		const rank = (list: (readonly [number, number])[]) => new Map([...list].sort((a, b) => b[1] - a[1]).map(([i], r) => [i, r]));
@@ -358,10 +402,49 @@ export function searchIndex(ws: string, index: CodeIndex, query: string, k = 8, 
 		const ids = new Set([...r1.keys(), ...[...r2.entries()].filter(([, r]) => r < 50).map(([i]) => i)]);
 		order = [...ids].map((i) => [i, (r1.has(i) ? 1 / (60 + (r1.get(i) ?? 0)) : 0) + (r2.has(i) ? 1 / (60 + (r2.get(i) ?? 0)) : 0)] as const);
 	}
+	// One hit per definition: its best window stands for it.
+	const seen = new Set<string>();
 	return order
 		.sort((a, b) => b[1] - a[1])
+		.filter(([i]) => {
+			const key = `${all[i].file}:${all[i].sym.line}:${all[i].sym.kind}`;
+			if (seen.has(key)) return false;
+			seen.add(key);
+			return true;
+		})
 		.slice(0, k)
-		.map(([i, s]) => ({ file: all[i].file, line: all[i].sym.line, end: all[i].sym.end, name: all[i].sym.parent ? `${all[i].sym.parent}.${all[i].sym.name}` : all[i].sym.name, kind: all[i].sym.kind, score: Number(s.toFixed(3)) }));
+		.map(([i, s]) => hitOf(all[i], s));
+}
+
+function hitOf(c: Chunk, score: number): Hit {
+	return { file: c.file, line: c.from ?? c.sym.line, end: c.to ?? c.sym.end, name: c.sym.parent ? `${c.sym.parent}.${c.sym.name}` : c.sym.name, kind: c.sym.kind, score: Number(score.toFixed(3)) };
+}
+
+/** How alike two definitions must be by meaning (cosine) to be named as similar code. */
+export const SIMILAR_MIN = 0.75;
+
+/** The vector of definition `line` in `file` (its first chunk), when the index has one. */
+export function vectorOf(ws: string, index: CodeIndex, file: string, line: number): number[] | undefined {
+	const { all, hashes } = corpus(ws, index);
+	const i = all.findIndex((c) => c.file === file && c.sym.line === line && c.sym.kind !== "module" && !c.from);
+	return i < 0 ? undefined : index.vectors?.[hashes[i]];
+}
+
+/** The definitions most like `vector` by meaning, at least `min` alike, one hit per definition; `skip` leaves chunks out. */
+export function similarCode(ws: string, index: CodeIndex, vector: number[], k: number, skip: (c: Chunk) => boolean, min = SIMILAR_MIN): Hit[] {
+	const { all, hashes } = corpus(ws, index);
+	const best = new Map<string, [number, number]>();
+	all.forEach((c, i) => {
+		const v = index.vectors?.[hashes[i]];
+		if (!v || skip(c)) return;
+		const s = cosine(vector, v);
+		const key = `${c.file}:${c.sym.line}`;
+		if (s >= min && s > (best.get(key)?.[1] ?? -1)) best.set(key, [i, s]);
+	});
+	return [...best.values()]
+		.sort((a, b) => b[1] - a[1])
+		.slice(0, k)
+		.map(([i, s]) => hitOf(all[i], s));
 }
 
 function cosine(a: number[], b: number[]): number {
@@ -384,6 +467,48 @@ export function chunkHash(text: string): string {
 export function embedCacheFile(url: string, model: string, env: NodeJS.ProcessEnv = process.env): string {
 	const dir = env.PI_MICRO_EMBED_CACHE || join(homedir(), ".local/state/pi-micro/embeddings");
 	return join(dir, `${createHash("sha1").update(`${url}\n${model}`).digest("hex").slice(0, 16)}.vec`);
+}
+
+/** The workspace's own vector index, next to its code index. */
+export function vectorsFile(indexFile: string): string {
+	return `${indexFile.replace(/\.json$/, "")}.vectors`;
+}
+
+/**
+ * Saves a workspace's vectors: a header (size, chunk hashes, signature) and the float32 values. Signed with this
+ * machine's key like the code index, so a planted or edited file is not loaded.
+ */
+export function saveVectors(file: string, vectors: Record<string, number[]>, env: NodeJS.ProcessEnv = process.env): void {
+	const sizes = new Map<number, number>();
+	for (const v of Object.values(vectors)) sizes.set(v.length, (sizes.get(v.length) ?? 0) + 1);
+	const dims = [...sizes.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 0;
+	const hashes = Object.keys(vectors).filter((h) => vectors[h].length === dims);
+	const data = new Float32Array(hashes.length * dims);
+	hashes.forEach((h, i) => data.set(vectors[h], i * dims));
+	const body = Buffer.from(data.buffer);
+	const head = Buffer.from(JSON.stringify({ dims, hashes, sig: sign(`${hashes.join(",")}:${createHash("sha256").update(body).digest("hex")}`, env) }));
+	const len = Buffer.alloc(4);
+	len.writeUInt32LE(head.length);
+	mkdirSync(dirname(file), { recursive: true });
+	writeFileSync(`${file}.tmp`, Buffer.concat([len, head, body]));
+	renameSync(`${file}.tmp`, file);
+}
+
+/** A workspace's saved vectors, or undefined when missing, unreadable or not signed with this machine's key. */
+export function loadVectors(file: string, env: NodeJS.ProcessEnv = process.env): Record<string, number[]> | undefined {
+	try {
+		const buf = readFileSync(file);
+		const n = buf.readUInt32LE(0);
+		const head = JSON.parse(buf.subarray(4, 4 + n).toString("utf8")) as { dims: number; hashes: string[]; sig: string };
+		const body = buf.subarray(4 + n);
+		const want = Buffer.from(sign(`${head.hashes.join(",")}:${createHash("sha256").update(body).digest("hex")}`, env));
+		const got = Buffer.from(String(head.sig));
+		if (got.length !== want.length || !timingSafeEqual(got, want) || body.length !== head.hashes.length * head.dims * 4) return undefined;
+		const data = new Float32Array(new Uint8Array(body).buffer);
+		return Object.fromEntries(head.hashes.map((h, i) => [h, Array.from(data.subarray(i * head.dims, (i + 1) * head.dims))]));
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -425,10 +550,12 @@ export async function embedChunks(
 	model: string,
 	signal?: AbortSignal,
 	env: NodeJS.ProcessEnv = process.env,
-	stats: { cached: number; fetched: number } = { cached: 0, fetched: 0 },
+	stats: { cached: number; fetched: number; total?: number } = { cached: 0, fetched: 0 },
 ): Promise<boolean> {
-	const texts = corpus(ws, index).texts.map((t) => t.slice(0, 2000));
-	const hashes = texts.map(chunkHash);
+	const c = corpus(ws, index);
+	const texts = c.texts.map((t) => t.slice(0, 2000));
+	const hashes = c.hashes;
+	stats.total = new Set(hashes).size;
 	const vectors = index.vectors ?? {};
 	const file = embedCacheFile(url, model, env);
 	const want = new Set(hashes.filter((h) => !vectors[h]));
@@ -541,6 +668,7 @@ export function enclosing(index: CodeIndex, file: string, line: number): string 
 }
 
 export function hitLine(h: Hit, index?: CodeIndex): string {
+	if (h.kind === "module") return `${h.file} top-level code (imports, constants)`;
 	const name = h.name.split(".");
 	const note = index ? noteOf(index, h.file, { name: name.pop() ?? h.name, ...(name.length ? { parent: name.pop() } : {}) }) : "";
 	return `${h.file}:${h.line}-${h.end} ${h.kind} ${h.name}${note ? ` (${note.slice(0, 120)})` : ""}`;
@@ -549,7 +677,9 @@ export function hitLine(h: Hit, index?: CodeIndex): string {
 /** The request's most related code and tests, for the UNDERSTAND/PLAN pin (tests listed apart: they would crowd out the code). */
 export function localize(ws: string, index: CodeIndex, request: string, k = 5, queryVector?: number[]): string {
 	const code = searchIndex(ws, index, request, k, queryVector, "code");
-	const tests = searchIndex(ws, index, request, 3, queryVector, "tests");
+	const tests = searchIndex(ws, index, request, 6, queryVector, "tests")
+		.filter((h) => h.kind !== "module")
+		.slice(0, 3);
 	if (!code.length && !tests.length) return "";
 	return (
 		`[pi-micro index] Code most related to the request (the harness's code index${index.notes ? "; notes in brackets are AI-written, check them in the code" : ""}; read before deciding): ${code.map((h) => hitLine(h, index)).join(" | ") || "none"}` +
@@ -612,6 +742,8 @@ export function fileGraph(index: CodeIndex): Map<string, Set<string>> {
 				for (const cand of files) if (cand === `${rel}.py` || cand.endsWith(`/${rel}.py`) || cand.endsWith(`${rel}/__init__.py`) || cand.endsWith(`${rel}.java`) || cand.endsWith(`/${rel.split("/").slice(0, -1).join("/")}.java`)) add(f, cand);
 			}
 			for (const c of e.calls) {
+				// A file that defines the name itself calls its own.
+				if (e.syms.some((s) => s.name === c && !s.parent)) continue;
 				const where = definedIn.get(c);
 				if (where && where.length <= 2) for (const w of where) add(f, w);
 			}

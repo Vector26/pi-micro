@@ -85,9 +85,11 @@ import {
 	embed,
 	embedChunks,
 	enclosing,
+	fileGraph,
 	hitLine,
 	indexPath,
 	loadIndex,
+	loadVectors,
 	localize,
 	makeLocal,
 	noteParts,
@@ -95,11 +97,14 @@ import {
 	parseNotes,
 	related,
 	saveIndex,
+	saveVectors,
 	scipStale,
 	searchIndex,
 	stampOf,
 	usesOf,
+	vectorsFile,
 } from "./lib/index.ts";
+import { type Failure, failuresIn, type Impact, impactNote, impactOf, SERVICE_TESTS, searchPattern, testCommandFor, testsByReach, touched } from "./lib/impact.ts";
 import { cannotIn, hedgeIn, rewordedErrors, ripples, unfinished } from "./lib/finish.ts";
 import { mutantBlock, survivors } from "./lib/mutate.ts";
 import { BRIEF_PLAIN, CASE_HINT, casesOf, EXAMPLE_QUESTION, exampleOf, JARGON_MAX, jargonShare, plainBrief, plainCases, plainMessage, USAGE_HEAD, usageOf, type SideLLM, type SideUI, sideChat, translateCorrection } from "./lib/plain.ts";
@@ -170,6 +175,11 @@ export function useCheckRunner(r: CheckRunner): () => void {
 const TEST_BLOCKS = 3;
 /** Follow-ups per request when a headless run stops before the work is done. */
 const MAX_NUDGES = 2;
+/** The existing tests the change reaches, run by the harness at review: at most this many files, this long. */
+const AFFECTED_FILES = 6;
+const AFFECTED_MS = 300_000;
+/** Folders a project's tests need that git does not track (environments, dependencies): linked into a baseline copy. */
+const ENV_DIRS = [".venv", "venv", "node_modules", ".m2repo", ".maven", ".jdk"];
 /** Follow-ups for a call that did not run (written as text or markup), in a row without a real call. Not stops: separate cap. */
 const MAX_UNRUN = 3;
 /** Where a headless stop follow-up goes; bin/headless.mjs listens (same string there). */
@@ -297,6 +307,13 @@ export default function piMicro(pi: ExtensionAPI) {
 	/** What the model was unsure of, could not do, or left unfinished (result file; with a user it is asked). */
 	const openPoints = new Set<string>();
 	let lastGaps: string[] = [];
+	/** Existing tests the change broke (the harness ran them at review; lib/impact.ts). */
+	let lastRegressions: Failure[] = [];
+	/** Existing tests' results at the baseline, by test id: true when it passed before the change. */
+	const baselinePassed = new Map<string, boolean>();
+	/** What the blast radius notes and the automatic lookups already showed: never twice the same. */
+	const impactShown = new Map<string, string>();
+	const autoLooked = new Set<string>();
 	let hedgeSeen: unknown;
 	let cannotNudged = false;
 	let finishNudged = false;
@@ -426,12 +443,143 @@ export default function piMicro(pi: ExtensionAPI) {
 		const blocked = leafItems(state)
 			.filter((i) => i.status === "blocked")
 			.map((i) => `step ${i.id} «${clip(i.text, 60)}» was given up${i.note ? `: ${clip(i.note, 80)}` : ""}`);
-		const diff = baselineSha ? await diffSince(sandboxExec, cwd, baselineSha) : null;
+		const change = await changeSince(cwd);
+		const diff = change?.diff ?? null;
 		const read = (p: string) => {
 			const file = workspaceFile(cwd, join(cwd, p));
 			return file ? readFileSync(file, "utf8") : null;
 		};
-		return [...blocked, ...(diff ? [...unfinished(diff, state.brief?.check ?? ""), ...rewordedErrors(diff, read, state.brief?.check ?? ""), ...ripples(diff, read, state.brief?.check ?? "")] : [])];
+		const broken = change && on("impact") ? await regressions(cwd, change) : [];
+		return [...blocked, ...broken, ...(diff ? [...unfinished(diff, state.brief?.check ?? ""), ...rewordedErrors(diff, read, state.brief?.check ?? ""), ...ripples(diff, read, state.brief?.check ?? "")] : [])];
+	}
+
+	/** The change since the baseline (git diff -U0) and the files it added; null without a baseline. */
+	async function changeSince(cwd: string): Promise<{ diff: string; added: Set<string> } | null> {
+		const diff = baselineSha ? await diffSince(sandboxExec, cwd, baselineSha) : null;
+		if (diff === null) return null;
+		const added = new Set<string>();
+		let file = "";
+		for (const l of diff.split("\n")) {
+			if (l.startsWith("diff --git ")) file = / b\/(.+)$/.exec(l)?.[1] ?? "";
+			else if (l.startsWith("new file mode") && file) added.add(file);
+		}
+		return { diff, added };
+	}
+
+	/** The change's blast radius (lib/impact.ts), of `files` only when given. Tests this work added are its own, not existing ones. */
+	async function radius(cwd: string, change: { diff: string; added: Set<string> }, files: string[] | undefined, max: number): Promise<Impact[]> {
+		const check = state.brief?.check ?? "";
+		const isTest = (p: string) => isTestPath(p, check);
+		const idx = await currentIndex(cwd);
+		const list = touched(idx, change.diff, isTest).filter((t) => !files || files.includes(t.file));
+		const impacts = impactOf(cwd, idx, list, isTest, max);
+		for (const i of impacts) for (const f of [...i.tests.keys()]) if (change.added.has(f)) i.tests.delete(f);
+		return impacts;
+	}
+
+	/** The existing test files a change reaches that can run here (integration tests need services), closest first. */
+	function runnableTests(impacts: Impact[]): string[] {
+		return testsByReach(impacts)
+			.filter((f) => !SERVICE_TESTS.test(f))
+			.slice(0, AFFECTED_FILES);
+	}
+
+	/**
+	 * The existing tests the change reaches, run by the harness: one that passed before the change and fails now is a gap
+	 * (fix the code, not the test); one that failed before as well is not this work's. Seen in the benchmark (iceberg-4304,
+	 * -4277): fixes that passed their own tests broke tests in other files that the model never ran.
+	 */
+	async function regressions(cwd: string, change: { diff: string; added: Set<string> }): Promise<string[]> {
+		lastRegressions = [];
+		const check = state.brief?.check ?? "";
+		if (!on("index") || !check) return [];
+		const t0 = Date.now();
+		const files = runnableTests(await radius(cwd, change, undefined, 6));
+		const command = testCommandFor(check, files);
+		if (!command) return [];
+		const now = await checkRunner(command, cwd, AFFECTED_MS).catch(() => undefined);
+		const failed = now && !now.ok && now.code !== null ? failuresIn(now.output ?? now.tail) : [];
+		const unknown = failed
+			.filter((f) => !baselinePassed.has(f.id))
+			.map((f) => f.id)
+			.slice(0, 40);
+		if (unknown.length) {
+			const before = await checkRunner(baselineCommand(check, unknown), cwd, AFFECTED_MS).catch(() => undefined);
+			const out = before?.output ?? before?.tail ?? "";
+			// Only a run that got as far as running the tests says anything about them.
+			if (before && before.code !== null && /\d+ (passed|failed)|Tests run: \d+/.test(out)) {
+				const failedBefore = new Set(failuresIn(out).map((f) => f.id));
+				for (const id of unknown) baselinePassed.set(id, !failedBefore.has(id));
+			}
+		}
+		lastRegressions = failed.filter((f) => baselinePassed.get(f.id) !== false);
+		log("regressions", { files: files.length, ok: !!now?.ok, failed: failed.length, broken: lastRegressions.length, ms: Date.now() - t0 });
+		return lastRegressions.length ? [regressionLine(check)] : [];
+	}
+
+	function regressionLine(check: string): string {
+		const n = lastRegressions.length;
+		const known = lastRegressions.every((f) => baselinePassed.get(f.id));
+		return (
+			`${n} existing test${n > 1 ? "s" : ""} ${known ? `passed before your change and fail${n > 1 ? "" : "s"} now` : `fail${n > 1 ? "" : "s"} now`} (the harness ran the tests your change reaches): ` +
+			`${lastRegressions
+				.slice(0, 4)
+				.map((f) => `${f.id}${f.msg ? ` (${clip(f.msg, 90)})` : ""}`)
+				.join("; ")}${n > 4 ? `; +${n - 4} more` : ""}. ` +
+			`Fix the code, not those tests, and run \`${testCommandFor(
+				check,
+				lastRegressions.slice(0, 8).map((f) => f.id),
+			)}\``
+		);
+	}
+
+	/** The check for `ids`, run on the baseline's files in a temporary copy: the workspace stays as it is. */
+	function baselineCommand(check: string, ids: string[]): string {
+		const links = ENV_DIRS.map((d) => `[ -e ${d} ] && ln -s "$PWD/${d}" "$B/${d}";`).join(" ");
+		return `B=$(mktemp -d) && git archive ${baselineSha} | tar -x -C "$B" && { ${links} true; } && cd "$B" && ${testCommandFor(check, ids)}`;
+	}
+
+	/**
+	 * Regular lookups without being asked: a search of the code (grep, rg) also gets the index's answer, by name or by
+	 * meaning, and the first read of a code file gets who uses it and its tests. Once per pattern and per file.
+	 */
+	async function autoLookup(cwd: string, tool: string, input: Record<string, unknown>): Promise<string> {
+		const check = state.brief?.check ?? "";
+		const pattern = tool === "bash" ? searchPattern(String(input.command ?? "")) : "";
+		const file = tool === "read" ? relative(cwd, gates.abs(input.path)) : "";
+		const key = pattern.length >= 3 ? `search:${pattern}` : file ? `read:${file}` : "";
+		if (!key || autoLooked.has(key)) return "";
+		autoLooked.add(key);
+		const idx = await currentIndex(cwd);
+		const list = (xs: string[], k: number) => `${xs.slice(0, k).join(", ")}${xs.length > k ? ` +${xs.length - k} more` : ""}`;
+		let lines: string[] = [];
+		if (file) {
+			if (!idx.files[file] || isTestPath(file, check)) return "";
+			const users = [...fileGraph(idx)].filter(([f, to]) => f !== file && to.has(file)).map(([f]) => f);
+			const code = users.filter((f) => !isTestPath(f, check));
+			const tests = users.filter((f) => isTestPath(f, check));
+			lines = [`${file} is used by ${code.length} file${code.length === 1 ? "" : "s"}${code.length ? ` (${list(code, 4)})` : ""}; tests that use it: ${tests.length ? list(tests, 4) : "none"}`];
+		} else if (/^[A-Za-z_][\w.]*$/.test(pattern)) {
+			const defs = defsOf(idx, pattern)
+				.filter((h) => !isTestPath(h.file, check))
+				.slice(0, 2);
+			if (!defs.length) return "";
+			const sites = usesOf(cwd, idx, pattern, true, "all", 80)
+				.flatMap((u) => {
+					const m = /^(.+?):(\d+): /.exec(u);
+					return m ? [{ file: m[1], line: Number(m[2]) }] : [];
+				})
+				.filter((s) => !defs.some((d) => d.file === s.file && s.line >= d.line && s.line <= d.end));
+			const by = [...new Set(sites.filter((s) => !isTestPath(s.file, check)).map((s) => `${enclosing(idx, s.file, s.line) ?? "top level"} (${s.file}:${s.line})`))];
+			const tests = [...new Set(sites.filter((s) => isTestPath(s.file, check)).map((s) => s.file))];
+			lines = [`${pattern} is defined at ${defs.map((d) => hitLine(d, idx)).join("; ")}`, `called from ${by.length ? list(by, 3) : "nowhere else"}; tests that call it: ${tests.length ? list(tests, 3) : "none"}`];
+		} else {
+			const qv = idx.vectors ? await queryVector(pattern) : undefined;
+			const hits = searchIndex(cwd, idx, pattern, 3, qv).map((h) => hitLine(h, idx));
+			if (hits.length) lines = [`Definitions most related to «${clip(pattern, 60)}» (${qv ? "words and meaning" : "words"}): ${hits.join("; ")}`];
+		}
+		log("auto_lookup", { kind: file ? "read" : "search", n: lines.length });
+		return lines.length ? `[pi-micro index] ${lines.join("\n")}` : "";
 	}
 
 	function finishBlock(gaps: string[]): string {
@@ -525,6 +673,10 @@ export default function piMicro(pi: ExtensionAPI) {
 		evidenceNudged = false;
 		laterAsks = 0;
 		lastGaps = [];
+		lastRegressions = [];
+		baselinePassed.clear();
+		impactShown.clear();
+		autoLooked.clear();
 		lastCheck = undefined;
 		hasTests = false;
 		reviewed = false;
@@ -620,6 +772,7 @@ export default function piMicro(pi: ExtensionAPI) {
 		indexFile = indexPath(ctx.cwd);
 		codeIndex = undefined;
 		indexStale = true;
+		vecLogged = false;
 		localized = { goal: "", line: "" };
 		knowledge = readKnowledge(knowledgeFile);
 		log("session_start", { goal: state.goal.slice(0, 200), agenda: state.agenda.length, off: [...cfg.off] });
@@ -1025,9 +1178,12 @@ export default function piMicro(pi: ExtensionAPI) {
 	/** The project's code index, current with the workspace (only changed files are re-read). */
 	async function currentIndex(cwd: string, _signal?: AbortSignal): Promise<CodeIndex> {
 		if (codeIndex && !indexStale) return codeIndex;
+		const first = !codeIndex;
 		const r = buildIndex(cwd, codeIndex ?? loadIndex(indexFile));
 		codeIndex = r.index;
 		indexStale = false;
+		// The workspace's own vectors, saved by its last complete pass: meaning search works before any new pass.
+		if (first && cfg.embedUrl && !codeIndex.vectors) codeIndex.vectors = loadVectors(vectorsFile(indexFile));
 		// Vectors for changed code come in the background: no lookup waits for them.
 		if (r.changed) autoVectors(cwd);
 		if (r.changed) {
@@ -1080,6 +1236,7 @@ export default function piMicro(pi: ExtensionAPI) {
 	 * one runs is queued (an edit changed the code); after a failure there is no new pass for a minute.
 	 */
 	let vecJob: Promise<void> | undefined;
+	let vecLogged = false;
 	let vecAgain = false;
 	let vecFailedAt = 0;
 	function autoVectors(cwd: string): Promise<void> | undefined {
@@ -1095,11 +1252,23 @@ export default function piMicro(pi: ExtensionAPI) {
 				vecAgain = false;
 				const t0 = Date.now();
 				const idx = await currentIndex(cwd, indexStop.signal);
-				const stats = { cached: 0, fetched: 0 };
+				const stats = { cached: 0, fetched: 0, total: 0 };
 				const ok = await embedChunks(cwd, idx, cfg.embedUrl, cfg.embedModel, indexStop.signal, process.env, stats);
 				// The index may have been rebuilt meanwhile (an edit): the new one keeps these vectors.
 				if (codeIndex && codeIndex !== idx && idx.vectors) codeIndex.vectors = { ...idx.vectors, ...(codeIndex.vectors ?? {}) };
-				if (!ok || stats.cached || stats.fetched) log("index_vectors", { ok, ms: Date.now() - t0, vectors: Object.keys(idx.vectors ?? {}).length, ...stats });
+				const vectors = Object.keys(idx.vectors ?? {}).length;
+				// The workspace's own vector index, next to its code index, after every complete pass that added vectors.
+				if (ok && (stats.cached || stats.fetched)) {
+					try {
+						saveVectors(vectorsFile(indexFile), idx.vectors ?? {});
+					} catch {
+						/* a cache: losing it costs the next pass */
+					}
+				}
+				if (!ok || stats.cached || stats.fetched || !vecLogged) {
+					vecLogged = true;
+					log("index_vectors", { ok, ms: Date.now() - t0, vectors, ...stats, coverage: stats.total ? Number((vectors / stats.total).toFixed(3)) : 0 });
+				}
 				if (!ok) {
 					vecFailedAt = Date.now();
 					break;
@@ -1818,6 +1987,33 @@ export default function piMicro(pi: ExtensionAPI) {
 				}
 			}
 		}
+		if (on("index") && !event.isError && (event.toolName === "bash" || event.toolName === "read")) {
+			try {
+				const found = await autoLookup(ctx.cwd, event.toolName, input);
+				if (found) extra.push({ type: "text", text: `\n${found}` });
+			} catch (e) {
+				log("auto_lookup_failed", { error: String(e).slice(0, 200) });
+			}
+		}
+		// Blast radius: after every change to the code, what it can affect, read off the code index (lib/impact.ts).
+		if (on("impact") && on("index") && changed && !event.isError && !syntax.note && baselineSha) {
+			const check = state.brief?.check ?? "";
+			const files = (event.toolName === "bash" ? writeTargets(String(input.command ?? "")) : [String(input.path ?? "")])
+				.map((p) => relative(ctx.cwd, gates.abs(p)))
+				.filter((p) => isCodePath(p) && !isTestPath(p, check));
+			if (files.length) {
+				const t0 = Date.now();
+				try {
+					const change = await changeSince(ctx.cwd);
+					const impacts = change ? await radius(ctx.cwd, change, files, 4) : [];
+					const note = impactNote(impacts, testCommandFor(check, runnableTests(impacts)), impactShown);
+					if (note) extra.push({ type: "text", text: `\n${note}` });
+					log("impact", { defs: impacts.length, callers: impacts.reduce((n, i) => n + i.callers.length, 0), tests: testsByReach(impacts).length, ms: Date.now() - t0 });
+				} catch (e) {
+					log("impact_failed", { error: String(e).slice(0, 200) });
+				}
+			}
+		}
 		const withExtra = () => (extra.length ? ({ content: [...(event.content as never[]), ...extra] } as never) : undefined);
 		if (changed && on("finish") && (before === "review" || before === "done")) lastGaps = await finishGaps(ctx.cwd);
 		if (!on("gates") || !gates.dirty || !state.brief?.check || !before || before === "understand" || before === "plan") return withExtra();
@@ -1890,7 +2086,10 @@ export default function piMicro(pi: ExtensionAPI) {
 			// Seen live: an answer showed `$ python3 split.py 120 4 15` printing 30.00; the program printed 34.50.
 			const wrong = on("claims") && !bad.length && !(lastCheck && !lastCheck.ok) ? await wrongOutputs(sandboxExec, ctx.cwd, shownRuns(reply)) : [];
 			if (lastCheck && !lastCheck.ok) nudge = `[pi-micro] The check \`${state.brief?.check}\` FAILS (the harness ran it), so the work is not done:\n${lastCheck.tail}`;
-			else if (bad.length) {
+			else if (on("impact") && lastRegressions.length) {
+				log("regressions_followup", { n: lastRegressions.length });
+				nudge = `[pi-micro] Not done: ${regressionLine(state.brief?.check ?? "")}.`;
+			} else if (bad.length) {
 				log("claims_review", { n: bad.length });
 				nudge = `[pi-micro claims] Your answer cites what does not exist (the harness looked):\n${bad.map((b) => `- ${b}`).join("\n")}\nCheck each one against the files, then answer again.`;
 			} else if (wrong.length) {

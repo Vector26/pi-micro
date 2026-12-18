@@ -125,7 +125,7 @@ test("index: with an embeddings endpoint, vectors are cached by content and fuse
 	const ws = project();
 	const { index } = buildIndex(ws);
 	assert.ok(await embedChunks(ws, index, url, "m", undefined, env));
-	assert.equal(Object.keys(index.vectors ?? {}).length, 9, "one per definition: 3 Java, 4 schema.py, helper, test_prune");
+	assert.equal(Object.keys(index.vectors ?? {}).length, 12, "one per definition (3 Java, 4 schema.py, helper, test_prune) and per file with top-level code (not util.py)");
 	const before = calls;
 	assert.ok(await embedChunks(ws, index, url, "m", undefined, env));
 	assert.equal(calls, before, "cached vectors are not fetched again");
@@ -136,12 +136,12 @@ test("index: with an embeddings endpoint, vectors are cached by content and fuse
 	const stats = { cached: 0, fetched: 0 };
 	const second = buildIndex(copy).index;
 	assert.ok(await embedChunks(copy, second, url, "m", undefined, env, stats));
-	assert.deepEqual(stats, { cached: 9, fetched: 1 }, "the shared cache answers for the same code in another project");
+	assert.deepEqual(stats, { cached: 12, fetched: 1, total: 13 }, "the shared cache answers for the same code in another project");
 	const third = buildIndex(copy).index;
 	const afterCopy = calls;
 	assert.ok(await embedChunks(copy, third, url, "m", undefined, env));
 	assert.equal(calls, afterCopy, "the vector added after the cut-off line is read back");
-	assert.equal(Object.keys(third.vectors ?? {}).length, 10);
+	assert.equal(Object.keys(third.vectors ?? {}).length, 13);
 	const saved = join(mkdtempSync(join(tmpdir(), "pim-ixd-")), "index.json");
 	saveIndex(saved, third, env);
 	assert.ok(!readFileSync(saved, "utf8").includes('"vectors"'), "vectors are kept in the shared cache, not in each index");
@@ -399,6 +399,6 @@ test("index (headless): the meaning search builds in the background; «where to 
 	assert.match(views[0], /\[pi-micro index\] Code most related to the request[^\n]*function truncate_upper_bound/, "found by meaning on the first turn");
 	assert.ok(inputs.includes("Query: Why do the statistics of long strings come out cut short?"), "the request is embedded as a query");
 	const ev = events().find((e) => e.event === "index_vectors");
-	assert.ok(ev?.ok && ev.fetched === 5, `every chunk embedded once, in the background: ${JSON.stringify(ev)}`);
-	assert.equal(readFileSync(embedCacheFile(env.PI_MICRO_EMBED_URL, "m", { ...process.env, ...env }), "utf8").trim().split("\n").length, 5, "kept in the shared cache");
+	assert.ok(ev?.ok && ev.fetched === 6 && ev.coverage === 1, `every chunk embedded once, in the background (5 definitions, schema.py's top level): ${JSON.stringify(ev)}`);
+	assert.equal(readFileSync(embedCacheFile(env.PI_MICRO_EMBED_URL, "m", { ...process.env, ...env }), "utf8").trim().split("\n").length, 6, "kept in the shared cache");
 });

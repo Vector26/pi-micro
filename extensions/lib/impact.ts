@@ -1,0 +1,341 @@
+/**
+ * Blast radius: what a change can affect, read off the code index (lib/index.ts) after every change to code, so a small
+ * model knows what it may break before it breaks it. Seen in the benchmark (ab1, iceberg-4304 and -4277): fixes that
+ * passed their own test broke three existing tests in another file, which the model never ran.
+ * For each definition the change touched:
+ *   callers   the call map: exact where the SCIP indexer resolved the name, by name otherwise
+ *   tests     the existing tests that reach it, directly or through up to two levels of callers (else the test files
+ *             that use its file); the harness runs them before the work counts as done
+ *   siblings  the same name defined elsewhere: other implementations that may need the same change
+ *   similar   code that does the same by meaning (vectors), for the same reason
+ * Pure over the index and the workspace's files.
+ */
+import { basename } from "node:path";
+import { simpleCommands } from "./danger.ts";
+import { type CodeIndex, defsOf, enclosing, fileGraph, type Sym, similarCode, usesOf, vectorOf } from "./index.ts";
+
+export interface Touched {
+	file: string;
+	name: string;
+	parent?: string;
+	/** function, method, class; "name" for a top-level constant or variable; "removed" for a definition the change deleted. */
+	kind: string;
+	line: number;
+	end: number;
+}
+
+export interface Site {
+	file: string;
+	line: number;
+	/** The definition the use is in (a test's name for a test file). */
+	in: string;
+}
+
+export interface Reach {
+	/** The tests in the file that reach the change. */
+	names: Set<string>;
+	/** 0: a test calls it; 1, 2: through that many levels of callers; 3: the file only imports its module. */
+	depth: number;
+}
+
+export interface Impact {
+	t: Touched;
+	callers: Site[];
+	tests: Map<string, Reach>;
+	siblings: string[];
+	similar: string[];
+}
+
+/** Tests that need services the sandbox does not have (no network): listed, never run by the harness. */
+export const SERVICE_TESTS = /(^|\/)(integration|integration_tests|e2e|system|benchmarks?|perf)(\/|$)/i;
+
+export const qualified = (t: { name: string; parent?: string }) => (t.parent ? `${t.parent}.${t.name}` : t.name);
+
+const DEF_HEAD = /^\s*(?:async\s+)?def\s+(\w+)|^\s*class\s+(\w+)|^\s*(?:export\s+)?(?:async\s+)?function\s+(\w+)/;
+const TOP_NAME = /^(?:export\s+)?(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)\s*(?::[^=]+)?=(?!=)/;
+
+function innermost(syms: Sym[], line: number): Sym | undefined {
+	return syms.filter((s) => s.line <= line && s.end >= line).sort((a, b) => a.end - a.line - (b.end - b.line))[0];
+}
+
+/**
+ * The definitions a diff (`git diff -U0`) touches in code files that are not tests, read off its hunk headers against
+ * the current index; also the top-level names it assigns and the definitions it deleted. Innermost definitions only
+ * (a method, not its whole class).
+ */
+export function touched(index: CodeIndex, diff: string, isTest: (p: string) => boolean): Touched[] {
+	const out = new Map<string, Touched>();
+	let file = "";
+	let syms: Sym[] = [];
+	let at = 0;
+	const removedDefs: [string, string][] = [];
+	for (const l of diff.split("\n")) {
+		if (l.startsWith("diff --git ")) {
+			const f = / b\/(.+)$/.exec(l)?.[1] ?? "";
+			file = index.files[f] && !isTest(f) ? f : "";
+			syms = file ? index.files[file].syms : [];
+			continue;
+		}
+		if (!file) continue;
+		const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(l);
+		if (h) {
+			at = Number(h[1]);
+			const n = h[2] === undefined ? 1 : Number(h[2]);
+			// A pure deletion sits between line `at` and the next one.
+			for (const ln of n === 0 ? [at, at + 1] : Array.from({ length: n }, (_, i) => at + i)) {
+				const s = innermost(syms, ln);
+				if (s) out.set(`${file}:${s.line}`, { file, name: s.name, ...(s.parent ? { parent: s.parent } : {}), kind: s.kind, line: s.line, end: s.end });
+			}
+			continue;
+		}
+		if (l.startsWith("+++") || l.startsWith("---")) continue;
+		const text = l.slice(1);
+		if (l.startsWith("-")) {
+			const d = DEF_HEAD.exec(text);
+			const name = d?.[1] ?? d?.[2] ?? d?.[3];
+			if (name) removedDefs.push([file, name]);
+		}
+		if ((l.startsWith("+") || l.startsWith("-")) && !/^\s/.test(text)) {
+			const m = TOP_NAME.exec(text);
+			const line = l.startsWith("+") ? at : 0;
+			if (m && !innermost(syms, line) && m[1].length > 2) out.set(`${file}:${m[1]}`, { file, name: m[1], kind: "name", line, end: line });
+		}
+		if (l.startsWith("+")) at++;
+	}
+	for (const [f, name] of removedDefs) {
+		if (!index.files[f]?.syms.some((s) => s.name === name)) out.set(`${f}:-${name}`, { file: f, name, kind: "removed", line: 0, end: 0 });
+	}
+	return [...out.values()];
+}
+
+const IMPORT_LINE = /^(?:from\s+\S+\s+import\b|import\s)/;
+
+function sitesOf(ws: string, index: CodeIndex, name: string, calls: boolean, isTest: (p: string) => boolean): Site[] {
+	return usesOf(ws, index, name, calls, "all", 80).flatMap((u) => {
+		const m = /^(.+?):(\d+): (.*)$/.exec(u);
+		// An import names the definition but runs none of it.
+		if (!m || IMPORT_LINE.test(m[3])) return [];
+		const line = Number(m[2]);
+		const inDef = enclosing(index, m[1], line) ?? "";
+		return [{ file: m[1], line, in: isTest(m[1]) ? (inDef.split(".").pop() ?? "") : inDef }];
+	});
+}
+
+/** What each touched definition can affect (at most `max` of them, in the order given). */
+export function impactOf(ws: string, index: CodeIndex, list: Touched[], isTest: (p: string) => boolean, max = 4): Impact[] {
+	const graph = fileGraph(index);
+	return list.slice(0, max).map((t) => {
+		const own = (s: Site) => s.file === t.file && s.line >= t.line && s.line <= t.end;
+		const calls = t.kind === "function" || t.kind === "method";
+		const direct = sitesOf(ws, index, qualified(t), calls, isTest).filter((s) => !own(s));
+		const callers = direct.filter((s) => !isTest(s.file));
+		const tests = new Map<string, Reach>();
+		const addTest = (s: Site, depth: number) => {
+			const r = tests.get(s.file) ?? { names: new Set<string>(), depth };
+			if (s.in) r.names.add(s.in);
+			r.depth = Math.min(r.depth, depth);
+			tests.set(s.file, r);
+		};
+		for (const s of direct) if (isTest(s.file)) addTest(s, 0);
+		// A test that calls a caller reaches the change too: up to two levels up, eight definitions a level.
+		const seen = new Set([qualified(t)]);
+		let frontier = [...new Set(callers.map((s) => s.in).filter(Boolean))].slice(0, 8);
+		for (let depth = 0; depth < 2 && frontier.length; depth++) {
+			const next: string[] = [];
+			for (const c of frontier) {
+				if (seen.has(c)) continue;
+				seen.add(c);
+				for (const s of sitesOf(ws, index, c, true, isTest)) {
+					if (isTest(s.file)) addTest(s, depth + 1);
+					else if (s.in && !seen.has(s.in)) next.push(s.in);
+				}
+			}
+			frontier = [...new Set(next)].slice(0, 8);
+		}
+		if (!tests.size) for (const [f, to] of graph) if (isTest(f) && to.has(t.file)) tests.set(f, { names: new Set(), depth: 3 });
+		const siblings = calls
+			? defsOf(index, t.name)
+					.filter((h) => !(h.file === t.file && h.line === t.line) && !isTest(h.file))
+					.slice(0, 4)
+					.map((h) => `${h.name} (${h.file}:${h.line})`)
+			: [];
+		const callerDefs = new Set(callers.map((s) => `${s.file}:${s.in}`));
+		const v = index.vectors && t.line ? vectorOf(ws, index, t.file, t.line) : undefined;
+		const similar = v
+			? similarCode(ws, index, v, 3, (c) => isTest(c.file) || (c.file === t.file && c.sym.line === t.line) || callerDefs.has(`${c.file}:${qualified(c.sym)}`) || c.sym.kind === "module").map(
+					(h) => `${h.name} (${h.file}:${h.line})`,
+				)
+			: [];
+		return { t, callers, tests, siblings, similar };
+	});
+}
+
+/** Test files by how directly they reach the change (a test that calls it first), then by how many tests do. */
+export function testsByReach(impacts: Impact[]): string[] {
+	const best = new Map<string, [number, number]>();
+	for (const i of impacts)
+		for (const [f, r] of i.tests) {
+			const [d, n] = best.get(f) ?? [9, 0];
+			best.set(f, [Math.min(d, r.depth), n + r.names.size]);
+		}
+	return [...best.entries()].sort((a, b) => a[1][0] - b[1][0] || b[1][1] - a[1][1]).map(([f]) => f);
+}
+
+function where(t: Touched): string {
+	return t.kind === "removed" ? `${t.file}, removed` : t.kind === "name" ? `${t.file}, top level` : `${t.file}:${t.line}-${t.end}`;
+}
+
+function usedBy(i: Impact): string {
+	if (i.t.kind === "removed") {
+		return i.callers.length
+			? `REMOVED, still used by ${i.callers
+					.slice(0, 3)
+					.map((s) => `${s.in || "top level"} (${s.file}:${s.line})`)
+					.join(", ")}${i.callers.length > 3 ? ` +${i.callers.length - 3}` : ""}: those break`
+			: "removed; nothing uses it";
+	}
+	if (!i.callers.length) return "nothing else calls it";
+	const by = [...new Map(i.callers.map((s) => [`${s.file}:${s.in}`, s])).values()];
+	return `called from ${by
+		.slice(0, 3)
+		.map((s) => `${s.in || "top level"} (${s.file === i.t.file ? `line ${s.line}` : `${s.file}:${s.line}`})`)
+		.join(", ")}${by.length > 3 ? ` +${by.length - 3} more` : ""}`;
+}
+
+const list = (xs: string[], k: number) => `${xs.slice(0, k).join(", ")}${xs.length > k ? ` +${xs.length - k} more` : ""}`;
+
+/**
+ * The note shown after a change, kept short: one line per touched definition (who calls it), one line for the existing
+ * tests that reach the change (the ones that call it first), other implementations and look-alike code, and the
+ * command that runs those tests. A line already shown, unchanged, is not shown again. `shown` remembers them.
+ */
+export function impactNote(impacts: Impact[], runTests: string | undefined, shown: Map<string, string>, max = 3): string {
+	if (!impacts.length) return "";
+	const files = testsByReach(impacts);
+	const runnable = files.filter((f) => !SERVICE_TESTS.test(f));
+	const reach = new Map<string, Set<string>>();
+	for (const i of impacts) for (const [f, r] of i.tests) reach.set(f, new Set([...(reach.get(f) ?? []), ...r.names]));
+	const fresh: string[] = [];
+	const old: string[] = [];
+	for (const i of impacts) {
+		const line = `• ${qualified(i.t)} (${where(i.t)}): ${usedBy(i)}`;
+		const key = `def:${i.t.file}:${qualified(i.t)}`;
+		if (shown.get(key) === line) old.push(qualified(i.t));
+		else {
+			shown.set(key, line);
+			fresh.push(line);
+		}
+	}
+	const tests = runnable.length
+		? `Existing tests that reach it: ${runnable
+				.slice(0, max)
+				.map((f) => {
+					const n = [...(reach.get(f) ?? [])];
+					return `${f}${n.length ? ` (${list(n, 2)})` : ""}`;
+				})
+				.join("; ")}${runnable.length > max ? `; +${runnable.length - max} more files` : ""}${files.length > runnable.length ? ` (and ${files.length - runnable.length} integration test files, not run here)` : ""}`
+		: files.length
+			? `Only integration tests reach it (${files.length} files, not run here): your own test must cover it.`
+			: "No existing test reaches it: only your own test will.";
+	const testsNew = shown.get("tests") !== tests;
+	shown.set("tests", tests);
+	const unseen = (xs: string[]) => [...new Set(xs)].filter((x) => !shown.has(`also:${x}`) && shown.set(`also:${x}`, ""));
+	const siblings = unseen(impacts.flatMap((i) => i.siblings));
+	const similar = unseen(impacts.flatMap((i) => i.similar));
+	const extra = [
+		...(siblings.length ? [`Same name elsewhere (may need the same change): ${list(siblings, 4)}`] : []),
+		...(similar.length ? [`Similar code by meaning (check it too): ${list(similar, 3)}`] : []),
+	];
+	const run = runTests ? `Run them now (the harness runs them before the work counts as done): \`${runTests}\`` : "";
+	if (!fresh.length && !testsNew && !extra.length) return `[pi-micro blast radius] As shown before for ${old.join(", ")}.${run ? ` ${run}` : ""}`;
+	const exact = impacts.some((i) => i.callers.length) ? "the call map" : "the code index";
+	return [
+		`[pi-micro blast radius] What your change can affect (${exact}${similar.length ? " and the meaning index" : ""}):`,
+		...fresh,
+		...(old.length ? [`(also changed, shown before: ${old.join(", ")})`] : []),
+		tests,
+		...extra,
+		...(run ? [run] : []),
+	].join("\n");
+}
+
+const TOKEN = /'[^']*'|"[^"]*"|\S+/g;
+const TEST_ARG = /(^|\/)tests?\/|(^|\/)test_[^/]*\.py\b|_test\.py\b|::|\.test\.[jt]sx?\b|Test\w*\.java\b/;
+const quote = (s: string) => (/^[\w./:@=+-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
+
+/**
+ * The check command made to run `targets` (test files, or pytest node ids) instead of its own tests: the test arguments
+ * and any -k filter are dropped, the targets appended; Maven gets -Dtest=Class,Class. Undefined when the check is not a
+ * runner this knows (pytest, Maven).
+ */
+export function testCommandFor(check: string, targets: string[]): string | undefined {
+	if (!check || !targets.length) return undefined;
+	if (/-Dtest=/.test(check)) return check.replace(/-Dtest=\S+/, `-Dtest=${[...new Set(targets.map((f) => basename(f.split("::")[0]).replace(/\.java$/, "")))].join(",")}`);
+	if (!/\bpytest\b/.test(check)) return undefined;
+	const words = check.match(TOKEN) ?? [];
+	const kept: string[] = [];
+	for (let i = 0; i < words.length; i++) {
+		const w = words[i];
+		if (w === "-k") {
+			i++;
+			continue;
+		}
+		if (/^-k./.test(w) || (!w.startsWith("-") && TEST_ARG.test(w.replace(/^['"]|['"]$/g, "")))) continue;
+		kept.push(w);
+	}
+	return `${kept.join(" ")} ${targets.map(quote).join(" ")}`;
+}
+
+export interface Failure {
+	id: string;
+	msg: string;
+}
+
+/** The failed tests a run names: pytest's FAILED/ERROR summary lines, Maven Surefire's failure lines. */
+export function failuresIn(output: string): Failure[] {
+	const out = new Map<string, string>();
+	for (const m of output.matchAll(/^(?:FAILED|ERROR) (\S+?)(?: - (.*))?$/gm)) out.set(m[1], (m[2] ?? "").trim());
+	for (const m of output.matchAll(/^\[ERROR\]\s+(?:Run \d+: )?([A-Z]\w*)\.(\w+):\d+\s*(.*)$/gm)) out.set(`${m[1]}#${m[2]}`, m[3].trim());
+	return [...out.entries()].map(([id, msg]) => ({ id, msg }));
+}
+
+const SEARCH = new Set(["grep", "egrep", "fgrep", "rg", "ag", "ack"]);
+const WITH_VALUE = new Set(["-f", "-A", "-B", "-C", "-m", "-g", "-t", "-T", "-d", "-D", "--include", "--exclude", "--exclude-dir", "--glob", "--type", "--max-count", "--context", "--after-context", "--before-context"]);
+
+/**
+ * What a shell command searches the code for (grep, rg, git grep and the like): its pattern without regex syntax, a
+ * leading def/class/function or self./this., so the harness can answer it from the index too; "" when it is no search.
+ */
+export function searchPattern(cmd: string): string {
+	for (const { words } of simpleCommands(cmd)) {
+		const w = words[0] === "git" && words[1] === "grep" ? words.slice(1) : words;
+		if (!SEARCH.has(basename(w[0] ?? ""))) continue;
+		let pattern = "";
+		for (let i = 1; i < w.length; i++) {
+			const a = w[i];
+			if (a === "-e" || a === "--regexp") {
+				pattern = w[i + 1] ?? "";
+				break;
+			}
+			if (a.startsWith("--regexp=")) {
+				pattern = a.slice(9);
+				break;
+			}
+			if (WITH_VALUE.has(a)) i++;
+			else if (!a.startsWith("-")) {
+				pattern = a;
+				break;
+			}
+		}
+		return pattern
+			.replace(/\\[bBsSwWdD][+*?]?/g, " ")
+			.replace(/\\(.)/g, "$1")
+			.replace(/\.\*|\.\+|[\^$()[\]{}|?*+,:;'"=<>]/g, " ")
+			.replace(/^\s*(?:async\s+)?(?:def|class|function|fn|func)\s+/, "")
+			.replace(/(^|\s)(?:self|this|cls)\./g, "$1")
+			.replace(/(^|\s)\.+/g, "$1")
+			.replace(/\s+/g, " ")
+			.trim();
+	}
+	return "";
+}
