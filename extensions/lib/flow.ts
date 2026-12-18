@@ -167,7 +167,7 @@ export function isCodePath(p: string): boolean {
 }
 
 const TEST_DIR = /(^|\/)(tests?|spec|__tests__)\//i;
-const TEST_FILE = /^(test_.+|.+_test\.[a-z]+|.+\.(test|spec)\.[a-z]+|tests?\.py|conftest\.py)$/i;
+const TEST_FILE = /^(test_.+|.+_(test|spec)\.[a-z]+|.+\.(test|spec)\.[a-z]+|tests?\.py|conftest\.py)$/i;
 
 /** A test file by convention, or a file the brief's check command names. */
 export function isTestPath(p: string, check = ""): boolean {

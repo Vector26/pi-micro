@@ -306,30 +306,86 @@ export function impactNote(impacts: Impact[], runTests: string | undefined, show
 }
 
 const TOKEN = /'[^']*'|"[^"]*"|\S+/g;
-const TEST_ARG = /(^|\/)tests?\/|(^|\/)test_[^/]*\.py\b|_test\.py\b|::|\.test\.[jt]sx?\b|Test\w*\.java\b/;
-const quote = (s: string) => (/^[\w./:@=+-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
+const TEST_ARG = /(^|\/)(tests?|spec|__tests__)\/|(^|\/)test_[^/]*\.py\b|_test\.(py|go)\b|::|\.(test|spec)\.[cm]?[jt]sx?\b|_spec\.rb\b|Test\w*\.java\b/;
+/** Flags that pick tests by name (pytest -k, Jest/Vitest -t, Mocha -g, RSpec -e), with their value. */
+const NAME_FILTER = /^(?:-k|-t|-g|-e|--grep|--fgrep|--testNamePattern|--example)$/;
+const GO_VALUE_FLAGS = new Set(
+	"-count -timeout -tags -p -parallel -cpu -bench -benchtime -coverprofile -covermode -coverpkg -o -exec -vet -shuffle -mod -modfile -gcflags -ldflags -asmflags -overlay -pkgdir -toolexec -blockprofile -cpuprofile -memprofile -mutexprofile -outputdir -trace -fuzz -fuzztime -list".split(" "),
+);
 
-/**
- * The check command made to run `targets` (test files, or pytest node ids) instead of its own tests: the test arguments
- * and any -k filter are dropped, the targets appended; Maven gets -Dtest=Class,Class. Undefined when the check is not a
- * runner this knows (pytest, Maven).
- */
-export function testCommandFor(check: string, targets: string[]): string | undefined {
-	if (!check || !targets.length) return undefined;
-	if (/-Dtest=/.test(check)) return check.replace(/-Dtest=\S+/, `-Dtest=${[...new Set(targets.map((f) => basename(f.split("::")[0]).replace(/\.java$/, "")))].join(",")}`);
-	if (!/\bpytest\b/.test(check)) return undefined;
+/** The check's words without its test arguments and name filters (the targets replace them). */
+function withoutTestArgs(check: string): string[] {
 	const words = check.match(TOKEN) ?? [];
 	const kept: string[] = [];
 	for (let i = 0; i < words.length; i++) {
 		const w = words[i];
-		if (w === "-k") {
+		if (NAME_FILTER.test(w)) {
 			i++;
 			continue;
 		}
-		if (/^-k./.test(w) || (!w.startsWith("-") && TEST_ARG.test(w.replace(/^['"]|['"]$/g, "")))) continue;
+		if (/^(?:-k|-t)./.test(w) || /^--(?:grep|testNamePattern|example)=/.test(w) || (!w.startsWith("-") && TEST_ARG.test(w.replace(/^['"]|['"]$/g, "")))) continue;
 		kept.push(w);
 	}
-	return `${kept.join(" ")} ${targets.map(quote).join(" ")}`;
+	return kept;
+}
+
+/** A Gradle --tests name: com.x.BarTest for src/test/java/com/x/BarTest.java, com.x.BarTest.m for com.x.BarTest#m. */
+function gradleName(t: string): string {
+	const f = t.split("::")[0];
+	if (f.includes("/")) {
+		const m = /\/(?:java|kotlin|groovy|scala)\/(.+)\.\w+$/.exec(f);
+		return m ? m[1].replace(/\//g, ".") : basename(f).replace(/\.\w+$/, "");
+	}
+	return f.replace("#", ".");
+}
+
+/** A go test package: ./dir for a test file (. at the top), an import path as it is. */
+function goPackage(t: string): string {
+	const f = testFileOf(t);
+	if (!f.endsWith(".go")) return f;
+	const d = dirname(f);
+	return d === "." ? "." : `./${d}`;
+}
+const quote = (s: string) => (/^[\w./:@=+-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
+
+/**
+ * The check command made to run `targets` (test files, or test ids from failuresIn) instead of its own tests. pytest takes
+ * files and node ids; Jest, Vitest, Mocha and RSpec take files; `npm|yarn|pnpm test` passes the files on to the test
+ * script; go test takes the targets' packages; Maven gets -Dtest=Class,Class and Gradle --tests Class. The check's own
+ * test arguments and name filters are dropped. Undefined when the check is not a runner this knows.
+ */
+export function testCommandFor(check: string, targets: string[]): string | undefined {
+	if (!check || !targets.length) return undefined;
+	const files = [...new Set(targets.map(testFileOf))];
+	const list = (xs: string[]) => xs.map(quote).join(" ");
+	if (/-Dtest=/.test(check) || /(^|[\s/])mvnw?\b/.test(check)) {
+		const classes = [...new Set(targets.map((f) => basename(f.split("::")[0]).replace(/\.(java|kt)$/, "")))].join(",");
+		return /-Dtest=/.test(check) ? check.replace(/-Dtest=\S+/, `-Dtest=${classes}`) : `${check} -Dtest=${classes} -Dsurefire.failIfNoSpecifiedTests=false`;
+	}
+	if (/(^|[\s/])gradlew?\b/.test(check)) {
+		const words = (check.match(TOKEN) ?? []).filter((w, i, all) => w !== "--tests" && all[i - 1] !== "--tests" && !w.startsWith("--tests="));
+		return `${words.join(" ")} ${[...new Set(targets.map(gradleName))].map((n) => `--tests ${quote(n)}`).join(" ")}`;
+	}
+	if (/\bgo\s+test\b/.test(check)) {
+		const words = check.match(TOKEN) ?? [];
+		if (words.includes("-args")) return undefined;
+		const at = words.findIndex((w, i) => w === "test" && words[i - 1] === "go");
+		const kept = words.slice(0, at + 1);
+		for (let i = at + 1; i < words.length; i++) {
+			const w = words[i];
+			if (w === "-run" || w === "-skip") i++;
+			else if (w.startsWith("-") && !/^-(?:run|skip)=/.test(w)) {
+				kept.push(w);
+				if (GO_VALUE_FLAGS.has(w) && i + 1 < words.length) kept.push(words[++i]);
+			} // anything else is a package: the targets' packages replace them
+		}
+		return `${kept.join(" ")} ${list([...new Set(targets.map(goPackage))])}`;
+	}
+	const script = /\b(npm|yarn|pnpm)\s+(?:run\s+)?test\b/.exec(check);
+	if (script) return script[1] === "npm" && !/\s--(\s|$)/.test(check) ? `${check} -- ${list(files)}` : `${check} ${list(files)}`;
+	if (/\b(?:jest|vitest|mocha|rspec)\b/.test(check)) return `${withoutTestArgs(check).join(" ")} ${list(files)}`;
+	if (/\bpytest\b/.test(check)) return `${withoutTestArgs(check).join(" ")} ${list(targets)}`;
+	return undefined;
 }
 
 /**
@@ -399,11 +455,37 @@ export interface Failure {
 	msg: string;
 }
 
-/** The failed tests a run names: pytest's FAILED/ERROR summary lines, Maven Surefire's failure lines. */
+/**
+ * The failed tests a run names, as ids testFileOf and testCommandFor understand: pytest's FAILED/ERROR summary lines,
+ * Maven Surefire's and Gradle's failure lines (Class#method), go test's `--- FAIL` lines under the package its `FAIL`
+ * line names (package::Test), Jest's FAIL file and ● names, Vitest's FAIL file > name, RSpec's failed examples.
+ */
 export function failuresIn(output: string): Failure[] {
 	const out = new Map<string, string>();
-	for (const m of output.matchAll(/^(?:FAILED|ERROR) (\S+?)(?: - (.*))?$/gm)) out.set(m[1], (m[2] ?? "").trim());
-	for (const m of output.matchAll(/^\[ERROR\]\s+(?:Run \d+: )?([A-Z]\w*)\.(\w+):\d+\s*(.*)$/gm)) out.set(`${m[1]}#${m[2]}`, m[3].trim());
+	const lines = output.split("\n");
+	const next = (i: number) =>
+		lines
+			.slice(i + 1, i + 5)
+			.map((x) => x.trim())
+			.find((x) => x && !/^(?:--- FAIL|●)/.test(x)) ?? "";
+	let jestFile = "";
+	let goTests: Array<[string, string]> = [];
+	lines.forEach((l, i) => {
+		let m: RegExpExecArray | null;
+		if ((m = /^(?:FAILED|ERROR) (\S+?)(?: - (.*))?$/.exec(l))) out.set(m[1], (m[2] ?? "").trim());
+		else if ((m = /^\[ERROR\]\s+(?:Run \d+: )?([A-Z]\w*)\.(\w+):\d+\s*(.*)$/.exec(l))) out.set(`${m[1]}#${m[2]}`, m[3].trim());
+		else if ((m = /^--- FAIL: (\S+) \(/.exec(l))) goTests.push([m[1], next(i)]);
+		else if ((m = /^FAIL\t(\S+)(?:\t| \[(\w+) failed\])/.exec(l))) {
+			// No failed test named: the package itself failed (a build error, a panic outside a test, a timeout).
+			if (!goTests.length) out.set(`${m[1]}::[${m[2] ?? "package"} failed]`, lines[i - 1]?.trim() ?? "");
+			for (const [name, msg] of goTests) out.set(`${m[1]}::${name}`, msg);
+			goTests = [];
+		} else if ((m = /^\s*FAIL\s+(\S+\.[cm]?[jt]sx?)\s+>\s+(.+?)\s*$/.exec(l))) out.set(`${m[1]}::${m[2]}`, next(i));
+		else if ((m = /^\s*(FAIL|PASS)\s+(\S+)\s*$/.exec(l))) jestFile = m[1] === "FAIL" ? m[2] : "";
+		else if (jestFile && (m = /^\s+● (.+?)\s*$/.exec(l)) && m[1] !== "Console") out.set(`${jestFile}::${m[1]}`, next(i));
+		else if ((m = /^([\w.$]+) > (.+?) FAILED\s*$/.exec(l))) out.set(`${m[1]}#${m[2].replace(/\s*[(>].*$/, "")}`, next(i));
+		else if ((m = /^rspec (?:\.\/)?(\S+?)(?::\d+|\[[\d:]+\]) # (.+?)\s*$/.exec(l))) out.set(`${m[1]}::${m[2]}`, "");
+	});
 	return [...out.entries()].map(([id, msg]) => ({ id, msg }));
 }
 

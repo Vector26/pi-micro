@@ -181,7 +181,7 @@ test("impact: the check made to run other tests: pytest files and ids replace th
 		"env -u PYTHONPATH .venv/bin/python -m pytest -q -p no:cacheprovider -W 'ignore:Falling back:UserWarning' tests/b.py 'tests/c.py::test_y[1]'",
 	);
 	assert.equal(testCommandFor("mvn -q test -Dtest=FooTest -o", ["src/test/java/org/x/BarTest.java", "BazTest#testA"]), "mvn -q test -Dtest=BarTest,BazTest#testA -o");
-	assert.equal(testCommandFor("npm test", ["a.test.ts"]), undefined);
+	assert.equal(testCommandFor("make test", ["a.test.ts"]), undefined);
 	assert.equal(testCommandFor(py, []), undefined);
 });
 
@@ -373,4 +373,59 @@ test("baseline: the copy runs its own code, not the workspace's that an editable
 		spawnSync("bash", ["-c", baselineCommand(sha, `.venv/bin/python -c "import pkg; print(pkg.f())"`, [".venv"], roots)], { cwd: ws, encoding: "utf8" }).stdout.trim();
 	assert.equal(run([]), "after", "without them the copy imports the changed workspace code");
 	assert.equal(run(importRoots(ws)), "before");
+});
+
+test("impact: other runners: go test packages, Jest/Vitest/RSpec files, npm test passes them on, Gradle --tests, Maven -Dtest added", () => {
+	assert.equal(testCommandFor("go test -count=1 ./... -run TestOld", ["pkg/add/add_test.go", "example.com/m/ok::TestFine", "root_test.go"]), "go test -count=1 ./pkg/add example.com/m/ok .");
+	assert.equal(testCommandFor("go test -timeout 60s -v ./pkg/...", ["a/b_test.go"]), "go test -timeout 60s -v ./a");
+	assert.equal(testCommandFor("npx jest --ci src/old.test.ts -t 'adds'", ["src/b.test.js::b › x", "src/c.test.js"]), "npx jest --ci src/b.test.js src/c.test.js");
+	assert.equal(testCommandFor("npx vitest run", ["src/sum.test.ts::sum > adds"]), "npx vitest run src/sum.test.ts");
+	assert.equal(testCommandFor("npm test", ["a.test.ts"]), "npm test -- a.test.ts");
+	assert.equal(testCommandFor("npm test -- --ci", ["a.test.ts"]), "npm test -- --ci a.test.ts");
+	assert.equal(testCommandFor("yarn test", ["a.test.ts"]), "yarn test a.test.ts");
+	assert.equal(testCommandFor("bundle exec rspec spec/old_spec.rb", ["spec/calc_spec.rb::Calc adds"]), "bundle exec rspec spec/calc_spec.rb");
+	assert.equal(testCommandFor("./gradlew test --tests OldTest -q", ["src/test/java/com/x/BarTest.java", "com.x.BazTest#testFoo"]), "./gradlew test -q --tests com.x.BarTest --tests com.x.BazTest.testFoo");
+	assert.equal(testCommandFor("mvn -q test", ["src/test/java/org/x/BarTest.java"]), "mvn -q test -Dtest=BarTest -Dsurefire.failIfNoSpecifiedTests=false");
+	for (const f of ["lib/calc_spec.rb", "pkg/add/add_test.go", "src/cart.spec.ts", "web/__tests__/cart.js"]) assert.ok(isTestPath(f), f);
+});
+
+test("impact: failed tests read off go test, Jest, Vitest, Gradle and RSpec output (go: real output)", () => {
+	const go = [
+		"# example.com/m/broken [example.com/m/broken.test]",
+		"broken/b_test.go:5:28: undefined: undefinedThing",
+		"FAIL\texample.com/m/broken [build failed]",
+		"--- FAIL: TestAdd (0.00s)",
+		"    add_test.go:7: got -1, want 3",
+		"--- FAIL: TestTable (0.00s)",
+		"    --- FAIL: TestTable/one (0.00s)",
+		"        add_test.go:14: bad",
+		"FAIL",
+		"FAIL\texample.com/m/add\t0.001s",
+		"ok  \texample.com/m/ok\t0.001s",
+		"--- FAIL: TestPanics (0.00s)",
+		"panic: assignment to entry in nil map [recovered]",
+		"\tpanic: assignment to entry in nil map",
+		"FAIL\texample.com/m/pan\t0.003s",
+		"FAIL",
+	].join("\n");
+	assert.deepEqual(failuresIn(go), [
+		{ id: "example.com/m/broken::[build failed]", msg: "broken/b_test.go:5:28: undefined: undefinedThing" },
+		{ id: "example.com/m/add::TestAdd", msg: "add_test.go:7: got -1, want 3" },
+		{ id: "example.com/m/add::TestTable", msg: "add_test.go:14: bad" },
+		{ id: "example.com/m/pan::TestPanics", msg: "panic: assignment to entry in nil map [recovered]" },
+	]);
+	const jest = "PASS src/a.test.js\nFAIL src/b.test.js\n  ● b › x\n\n    expect(received).toBe(expected) // Object.is equality\n\n  ● Console\n\n    console.log\n\nTest Suites: 1 failed, 1 passed, 2 total";
+	assert.deepEqual(failuresIn(jest), [{ id: "src/b.test.js::b › x", msg: "expect(received).toBe(expected) // Object.is equality" }]);
+	const vitest = " ❯ src/sum.test.ts (2 tests | 1 failed) 5ms\n   × sum > adds 6ms\n\n FAIL  src/sum.test.ts > sum > adds\nAssertionError: expected 3 to be 4 // Object.is equality";
+	assert.deepEqual(failuresIn(vitest), [{ id: "src/sum.test.ts::sum > adds", msg: "AssertionError: expected 3 to be 4 // Object.is equality" }]);
+	const gradle = "> Task :test FAILED\n\ncom.x.BarTest > testFoo() FAILED\n    org.opentest4j.AssertionFailedError at BarTest.java:12\n\ncom.x.BarTest > param(int) > [1] 1 FAILED\n    java.lang.AssertionError at BarTest.java:20";
+	assert.deepEqual(failuresIn(gradle), [
+		{ id: "com.x.BarTest#testFoo", msg: "org.opentest4j.AssertionFailedError at BarTest.java:12" },
+		{ id: "com.x.BarTest#param", msg: "java.lang.AssertionError at BarTest.java:20" },
+	]);
+	const rspec = "Failed examples:\n\nrspec ./spec/calc_spec.rb:4 # Calc adds two numbers\nrspec ./spec/calc_spec.rb[1:2] # Calc subtracts";
+	assert.deepEqual(failuresIn(rspec).map((f) => f.id), ["spec/calc_spec.rb::Calc adds two numbers", "spec/calc_spec.rb::Calc subtracts"]);
+	// The ids lead back to what to run: the package, the file, the class.
+	assert.equal(testCommandFor("go test ./...", failuresIn(go).map((f) => f.id)), "go test example.com/m/broken example.com/m/add example.com/m/pan");
+	assert.equal(testCommandFor("./gradlew test", failuresIn(gradle).map((f) => f.id)), "./gradlew test --tests com.x.BarTest.testFoo --tests com.x.BarTest.param");
 });

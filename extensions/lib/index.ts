@@ -150,9 +150,33 @@ function blockEnd(lines: string[], start: number, python: boolean): number {
 
 const JAVA_METHOD = /^\s*(?:(?:public|private|protected|static|final|abstract|synchronized|native|default|override|suspend|open|internal)\s+)*(?:<[^>]+>\s+)?(?:[\w$.<>[\],?]+\s+)+([a-zA-Z_$][\w$]*)\s*\([^;{]*(?:\{|$)/;
 
+/** The end of a Ruby block opened at line `start` (1-based): the `end` at its indentation, or the line itself for a one-liner. */
+function rubyEnd(lines: string[], start: number): number {
+	const open = lines[start - 1];
+	if (/\bend\s*$/.test(open) || /^\s*def\s+[\w.]+[?!]?(?:\([^)]*\))?\s*=\s*\S/.test(open)) return start;
+	const indent = /^\s*/.exec(open)?.[0].length ?? 0;
+	for (let i = start; i < lines.length; i++) {
+		if (!lines[i].trim()) continue;
+		if ((/^\s*/.exec(lines[i])?.[0].length ?? 0) <= indent) return /^\s*end\b/.test(lines[i]) ? i + 1 : i;
+	}
+	return lines.length;
+}
+
+const JS_FILE = /\.[cm]?[jt]sx?$/;
+const JS_ARROW = /^\s*(?:export\s+)?(?:default\s+)?(?:const|let|var)\s+([\w$]+)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:function\b|(?:\([^)]*\)|[\w$]+)\s*(?::[^=]+?)?=>)/;
+const JS_METHOD = /^\s*(?:(?:public|private|protected|static|readonly|async|override|abstract|get|set|declare)\s+)*\*?\s*(#?[\w$]+)\s*(?:<[^>]*>)?\s*\([^;]*\)\s*(?::\s*[^;{]+?)?\s*\{\s*$/;
+const GO_TYPE = /^type\s+([A-Za-z_]\w*)(?:\[[^\]]*\])?\s+(?:struct|interface)\b/;
+const GO_METHOD = /^func\s+\(\s*(?:\w+\s+)?\*?\s*([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*\)\s*([A-Za-z_]\w*)\s*[[(]/;
+const RUST_IMPL = /^\s*impl(?:<[^>]*>)?\s+(?:[\w:<>, ]+?\s+for\s+)?([A-Za-z_]\w*)/;
+const RUST_FN = /^\s*(?:pub(?:\([\w:\s]+\))?\s+)?(?:(?:async|const|unsafe|extern\s+"[^"]*")\s+)*fn\s+(\w+)/;
+
 /** Definitions in one file. */
 export function symbolsOf(text: string, path: string): Sym[] {
 	const python = extname(path) === ".py";
+	const ruby = extname(path) === ".rb";
+	const go = extname(path) === ".go";
+	const rust = extname(path) === ".rs";
+	const js = JS_FILE.test(path);
 	const lines = text.split("\n");
 	const out: Sym[] = [];
 	const stack: { name: string; end: number }[] = [];
@@ -171,11 +195,41 @@ export function symbolsOf(text: string, path: string): Sym[] {
 			}
 			return;
 		}
+		if (ruby) {
+			if ((m = /^\s*(?:class|module)\s+(?:[A-Z]\w*::)*([A-Z]\w*)/.exec(l))) {
+				const end = rubyEnd(lines, n);
+				out.push({ name: m[1], kind: "class", line: n, end, ...(parent ? { parent } : {}) });
+				stack.push({ name: m[1], end });
+			} else if ((m = /^\s*def\s+(?:self\.)?([A-Za-z_]\w*[?!=]?)/.exec(l))) {
+				out.push({ name: m[1], kind: parent ? "method" : "function", line: n, end: rubyEnd(lines, n), ...(parent ? { parent } : {}) });
+			}
+			return;
+		}
+		// Go: a method sits outside its type's braces and names the type as its receiver.
+		if (go && (m = GO_TYPE.exec(l))) {
+			out.push({ name: m[1], kind: "class", line: n, end: blockEnd(lines, n, false) });
+			return;
+		}
+		if (go && (m = GO_METHOD.exec(l))) {
+			out.push({ name: m[2], kind: "method", line: n, end: blockEnd(lines, n, false), parent: m[1] });
+			return;
+		}
+		// Rust: the methods of `impl Type` (or `impl Trait for Type`) belong to Type, already defined by its struct.
+		if (rust && (m = RUST_IMPL.exec(l))) {
+			stack.push({ name: m[1], end: blockEnd(lines, n, false) });
+			return;
+		}
+		if (js && (m = JS_ARROW.exec(l))) {
+			// An expression body (`=> a + b`) ends on its line; a braced one where its braces close.
+			const end = /=>\s*[^{\s]/.test(l) ? n : blockEnd(lines, n, false);
+			out.push({ name: m[1], kind: parent ? "method" : "function", line: n, end, ...(parent ? { parent } : {}) });
+			return;
+		}
 		if ((m = /\b(?:class|interface|enum|record|struct|trait|object)\s+([A-Z_$][\w$]*)/.exec(l)) && !/^\s*(\/\/|\*|\/\*)/.test(l)) {
 			const end = blockEnd(lines, n, false);
 			out.push({ name: m[1], kind: "class", line: n, end, ...(parent ? { parent } : {}) });
 			stack.push({ name: m[1], end });
-		} else if ((m = /\bfunction\s+([\w$]+)\s*\(/.exec(l) ?? /^\s*(?:pub\s+)?fn\s+(\w+)/.exec(l) ?? /^func\s+(?:\([^)]*\)\s*)?(\w+)\s*\(/.exec(l) ?? JAVA_METHOD.exec(l))) {
+		} else if ((m = /\bfunction\s*\*?\s*([\w$]+)\s*(?:<[^>]*>)?\s*\(/.exec(l) ?? RUST_FN.exec(l) ?? /^func\s+(\w+)\s*[[(]/.exec(l) ?? JAVA_METHOD.exec(l) ?? (js && parent ? JS_METHOD.exec(l) : null))) {
 			if (KEYWORDS.has(m[1]) || /^\s*(return|new|throw|else)\b/.test(l)) return;
 			out.push({ name: m[1], kind: parent ? "method" : "function", line: n, end: blockEnd(lines, n, false), ...(parent ? { parent } : {}) });
 		}

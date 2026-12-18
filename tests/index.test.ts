@@ -465,3 +465,58 @@ test("index (headless): the meaning search builds in the background; «where to 
 	assert.ok(ev?.ok && ev.fetched === 6 && ev.coverage === 1, `every chunk embedded once, in the background (5 definitions, schema.py's top level): ${JSON.stringify(ev)}`);
 	assert.equal(readFileSync(embedCacheFile(env.PI_MICRO_EMBED_URL, "m", { ...process.env, ...env }), "utf8").trim().split("\n").length, 6, "kept in the shared cache");
 });
+
+test("index: definitions in Go, JavaScript/TypeScript, Ruby and Rust, with the type each method belongs to", () => {
+	const row = (s: { name: string; kind: string; parent?: string; line: number; end: number }) => [s.name, s.kind, s.parent ?? "", s.line, s.end];
+	const go = "package add\n\ntype Calc struct {\n\tn int\n}\n\ntype Op interface {\n\tDo() int\n}\n\nfunc (c *Calc) Add(a int) int {\n\treturn c.n + a\n}\n\nfunc Map[T any](xs []T) []T {\n\treturn xs\n}\n";
+	assert.deepEqual(symbolsOf(go, "add/add.go").map(row), [
+		["Calc", "class", "", 3, 5],
+		["Op", "class", "", 7, 9],
+		["Add", "method", "Calc", 11, 13],
+		["Map", "function", "", 15, 17],
+	]);
+	const ts = [
+		"export class Cart {",
+		"  private items: Item[] = [];",
+		"  constructor(private tax: number) {",
+		"  }",
+		"  add(item: Item): void {",
+		"    if (item) {",
+		"      this.items.push(item);",
+		"    }",
+		"  }",
+		"  async *each() {",
+		"  }",
+		"}",
+		"export const total = (c: Cart): number => c.items.length;",
+		"const load = async ({ id }) => {",
+		"  return id;",
+		"};",
+		"export function* ids<T>(xs: T[]) {",
+		"}",
+	].join("\n");
+	assert.deepEqual(symbolsOf(ts, "src/cart.ts").map(row), [
+		["Cart", "class", "", 1, 12],
+		["constructor", "method", "Cart", 3, 4],
+		["add", "method", "Cart", 5, 9],
+		["each", "method", "Cart", 10, 11],
+		["total", "function", "", 13, 13],
+		["load", "function", "", 14, 16],
+		["ids", "function", "", 17, 18],
+	]);
+	const rb = "module Shop\n  class Cart\n    def initialize(tax)\n      @tax = tax\n    end\n\n    def self.empty?\n      true\n    end\n\n    def total = 0\n  end\nend\n";
+	assert.deepEqual(symbolsOf(rb, "lib/shop/cart.rb").map(row), [
+		["Shop", "class", "", 1, 13],
+		["Cart", "class", "Shop", 2, 12],
+		["initialize", "method", "Cart", 3, 5],
+		["empty?", "method", "Cart", 7, 9],
+		["total", "method", "Cart", 11, 11],
+	]);
+	const rs = "pub struct Calc { n: i32 }\n\nimpl Calc {\n    pub fn add(&self, a: i32) -> i32 {\n        self.n + a\n    }\n    pub(crate) async fn load() {}\n}\n\nfn main() {}\n";
+	assert.deepEqual(symbolsOf(rs, "src/lib.rs").map(row), [
+		["Calc", "class", "", 1, 1],
+		["add", "method", "Calc", 4, 6],
+		["load", "method", "Calc", 7, 7],
+		["main", "function", "", 10, 10],
+	]);
+});
