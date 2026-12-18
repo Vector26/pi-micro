@@ -18,7 +18,7 @@ import { readdirSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { activePath, clip, leafItems, type MicroState, openItems } from "./agenda.ts";
 import type { CheckResult } from "./check.ts";
-import { simpleCommands, withoutHeredocBodies } from "./danger.ts";
+import { simpleCommands, withoutHeredocBodies, writesTo } from "./danger.ts";
 
 export type Phase = "understand" | "plan" | "test" | "build" | "review" | "done";
 
@@ -176,32 +176,20 @@ export function isTestPath(p: string, check = ""): boolean {
 	return check.split(/\s+/).some((w) => w && basename(w) === basename(rel) && isCodePath(w));
 }
 
-const unquote = (t: string) => t.replace(/^(['"])([\s\S]*)\1$/, "$2");
-
 /** Files a shell command writes, as far as its text shows: redirects, tee, sed -i, cp/mv targets, touch. */
 export function writeTargets(cmd: string): string[] {
 	const out: string[] = [];
-	const body = withoutHeredocBodies(cmd).replace(/(?<!<)<<(?!<)-?\s*['"]?\w+['"]?/g, " ");
 	// Quote-aware: a newline or ; inside a quoted script is not a command boundary. Seen live (iceberg-4748): a multi-line
 	// `sed -i '/x/a \\<newline>    def f(self): ...' schema.py` changed code while the test-first gate saw no target.
-	for (const { raw } of simpleCommands(body)) {
-		const tokens = raw.match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
-		const w: string[] = [];
-		for (let i = 0; i < tokens.length; i++) {
-			const r = /^(\d*)(<<<|<|>>?)(.*)$/s.exec(tokens[i]);
-			if (!r) {
-				w.push(unquote(tokens[i]));
-				continue;
-			}
-			const target = unquote(r[3] || tokens[++i] || "");
-			if (r[2].startsWith(">") && !r[1] && target && !target.startsWith("&") && target !== "/dev/null") out.push(target);
-		}
+	for (const { words: w, redirects } of simpleCommands(withoutHeredocBodies(cmd))) {
+		// Standard output only: `2>err.log` keeps messages, it does not write the work.
+		for (const r of redirects) if (writesTo(r) && (r.fd === "" || r.fd === "1")) out.push(r.target);
 		const args = w.slice(1).filter((a) => !a.startsWith("-"));
 		if (w[0] === "tee" || w[0] === "touch") out.push(...args);
 		else if (w[0] === "sed" && w.some((a) => /^-i/.test(a))) out.push(...args.slice(1));
 		else if ((w[0] === "cp" || w[0] === "mv") && args.length >= 2) out.push(args[args.length - 1]);
 	}
-	return out.map((t) => t.replace(/^['"]|['"]$/g, ""));
+	return out;
 }
 
 const SKIP = new Set(["node_modules", "__pycache__", "venv", ".venv", "dist", "build", "target"]);

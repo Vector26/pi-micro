@@ -7,7 +7,7 @@
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { simpleCommands, withoutHeredocBodies } from "./danger.ts";
+import { simpleCommands, withoutHeredocBodies, writesTo } from "./danger.ts";
 import { isTestPath } from "./flow.ts";
 
 export interface Brief {
@@ -237,16 +237,13 @@ const GIT_READ = new Set(["status", "log", "diff", "show", "ls-files", "blame", 
 /** Does this shell command change files? (Before the brief only looking is allowed.) */
 export function writesFiles(cmd: string): boolean {
 	// A heredoc body is data, not redirections: keep only the command line before it.
-	for (const { raw, words: all } of simpleCommands(withoutHeredocBodies(cmd))) {
+	for (const { words: all, redirects } of simpleCommands(withoutHeredocBodies(cmd))) {
 		const words = all.slice(all.findIndex((w) => !/^\w+=/.test(w)));
 		const name = (words[0] ?? "").replace(/^.*\//, "");
 		if (WRITERS.has(name)) return true;
 		if (name === "sed" && words.some((w) => /^-[a-z]*i/.test(w) || w === "--in-place")) return true;
 		if (name === "git" && words[1] && !GIT_READ.has(words[1])) return true;
-		const bare = raw
-			.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, "''")
-			.replace(/\d?>&\d|&?>{1,2}\s*\/dev\/null|\d>{1,2}\s*\/dev\/null/g, " ");
-		if (/>/.test(bare)) return true;
+		if (redirects.some(writesTo)) return true;
 	}
 	return false;
 }

@@ -9,7 +9,7 @@
  *   deny     PI_MICRO_WEB_DENY: comma list of URL substrings never fetched nor shown (a benchmark uses it to keep
  *            the upstream fix of the bug under test out of reach); every URL is logged
  */
-import { lookup as dnsLookup } from "node:dns";
+import { lookup as dnsLookup, type LookupAddress } from "node:dns";
 import { request } from "node:https";
 import { isIP } from "node:net";
 
@@ -52,12 +52,18 @@ export function urlProblem(raw: string, deny: string[] = []): string | null {
 	return null;
 }
 
-/** A DNS lookup that refuses private answers: the check happens on the address the socket connects to. */
-function safeLookup(hostname: string, options: object, cb: (err: Error | null, address: string, family: number) => void): void {
-	dnsLookup(hostname, { ...options, all: false }, (err, address, family) => {
+/**
+ * A DNS lookup that refuses private answers: the check happens on the addresses the socket may connect to. Node 20+
+ * asks for all of them (`all`, to try IPv4 and IPv6 together) and needs a list back: answering one address there
+ * failed every fetch with "Invalid IP address: undefined".
+ */
+export function safeLookup(hostname: string, options: { all?: boolean }, cb: (err: Error | null, address: string | LookupAddress[], family?: number) => void): void {
+	dnsLookup(hostname, { ...options, all: true }, (err, addresses) => {
 		if (err) return cb(err, "", 0);
-		if (privateAddress(address)) return cb(new Error(`${hostname} resolves to a private address`), "", 0);
-		cb(null, address, family);
+		const ok = addresses.filter((a) => !privateAddress(a.address));
+		if (!ok.length) return cb(new Error(`${hostname} resolves to a private address`), "", 0);
+		if (options.all) cb(null, ok);
+		else cb(null, ok[0].address, ok[0].family);
 	});
 }
 

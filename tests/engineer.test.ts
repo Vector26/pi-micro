@@ -4,12 +4,12 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
-import { CHECKPOINT_REF, checkpoint, checkpointMode, listCheckpoints } from "../extensions/lib/checkpoint.ts";
+import { CHECKPOINT_REF, changedSince, checkpoint, checkpointMode, listCheckpoints, restoreFiles } from "../extensions/lib/checkpoint.ts";
 import { cloneArgv, cloneRequest, headlessAllowed } from "../extensions/lib/fetch.ts";
 import { addLessons, knowledgePath, knowledgePrompt, lessonsIn, readKnowledge, writeKnowledge } from "../extensions/lib/knowledge.ts";
 import { audit, manifestChanges, readManifests } from "../extensions/lib/yagni.ts";
@@ -205,4 +205,30 @@ test("knowledge across sessions: the passing check and the model's lesson reach 
 	await second.session.agent.waitForIdle();
 	assert.match(system, /What earlier sessions learned about this project[\s\S]*`python3 -m pytest -q`[\s\S]*calc\.py is imported from the project root/);
 	assert.ok(readFileSync(knowledgePath(second.cwd, dir), "utf8").includes("Verified check"));
+});
+
+test("checkpoint: files with unusual names are listed and put back exactly; a name is never a pattern (code review)", async () => {
+	const ws = tmp("pim-cp3-");
+	const exec = hostExec();
+	for (const n of ["café.py", 'we"ird.py', "[ab].py", "a.py", "sp ace.py", ":x.py"]) writeFileSync(join(ws, n), `${n} v1\n`);
+	const cp = await checkpoint(exec, ws, "pi-micro: baseline");
+	const sha = cp.sha as string;
+	assert.ok(sha);
+	writeFileSync(join(ws, "café.py"), "v2\n");
+	rmSync(join(ws, 'we"ird.py'));
+	writeFileSync(join(ws, "[ab].py"), "v2\n");
+	writeFileSync(join(ws, "a.py"), "v2 kept\n");
+	writeFileSync(join(ws, ":x.py"), "v2\n");
+	writeFileSync(join(ws, "new é.py"), "new\n");
+	const changed = (await changedSince(exec, ws, sha)) ?? [];
+	assert.deepEqual(changed.map((c) => c.join(" ")).sort(), ["A new é.py", 'D we"ird.py', "M :x.py", "M [ab].py", "M a.py", "M café.py"]);
+	assert.equal(await restoreFiles(exec, ws, sha, changed.filter(([, p]) => p !== "a.py")), true);
+	assert.equal(readFileSync(join(ws, "café.py"), "utf8"), "café.py v1\n");
+	assert.equal(readFileSync(join(ws, 'we"ird.py'), "utf8"), 'we"ird.py v1\n');
+	assert.equal(readFileSync(join(ws, "[ab].py"), "utf8"), "[ab].py v1\n");
+	assert.equal(readFileSync(join(ws, "a.py"), "utf8"), "v2 kept\n", "[ab].py is a name, not a pattern that also matches a.py");
+	assert.equal(readFileSync(join(ws, ":x.py"), "utf8"), ":x.py v1\n", "a leading colon is part of the name, not git's pattern syntax");
+	assert.equal(existsSync(join(ws, "new é.py")), false);
+	assert.equal(await restoreFiles(exec, ws, sha, [["M", "café.py"], ["M", "never-there.py"], ["A", "sp ace.py"]]), false);
+	assert.equal(existsSync(join(ws, "sp ace.py")), true, "nothing is removed when the rest could not come back");
 });

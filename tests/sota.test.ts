@@ -476,3 +476,12 @@ test("rollback: a check that cannot import the project's own code never rolls th
 	assert.match(views[4], /This failure comes from how the check runs, not from your code: Python cannot import «calc», which is this project's own code \(calc\.py\)/);
 	assert.ok(readFileSync(join(cwd, "calc.py"), "utf8").includes("a + b"), "the last change stays");
 });
+
+test("research: the address check answers the way Node asked, one address or all of them (seen live: every fetch failed)", async () => {
+	const { safeLookup } = await import("../extensions/lib/web.ts");
+	const ask = (host: string, all: boolean) => new Promise<unknown[]>((done) => safeLookup(host, { all }, (err, a, f) => done([err?.message ?? null, a, f])));
+	assert.deepEqual(await ask("8.8.8.8", true), [null, [{ address: "8.8.8.8", family: 4 }], undefined]);
+	assert.deepEqual(await ask("8.8.8.8", false), [null, "8.8.8.8", 4]);
+	assert.match(String((await ask("127.0.0.1", true))[0]), /private address/);
+	assert.match(String((await ask("localhost", false))[0]), /private address/);
+});

@@ -277,3 +277,18 @@ test("finish: a ripple says when its line runs: the enclosing branch and functio
 	assert.equal(guardOf(java, 3), " (under `for (String x : xs)` at line 3, in size)");
 	assert.equal(guardOf(["TOP = 1", "USE = TOP"], 1), "", "top level: nothing to say");
 });
+
+test("environment: only a shell's own words mean a program is missing; an application's «not found» is the code's (code review)", () => {
+	const ws = mkdtempSync(join(tmpdir(), "pim-env-"));
+	for (const line of ["Error: not found", "KeyError: not found", "user: not found", "E   LookupError: key: not found", "HTTP 404: not found"]) assert.equal(envProblem(line, ws), null, line);
+	const missing: Array<[string, string]> = [
+		["sh: 1: mvn: not found", "mvn"],
+		["/bin/sh: 1: node: not found", "node"],
+		["./run.sh: line 3: go: command not found", "go"],
+		["bash: cargo: command not found", "cargo"],
+		["zsh: command not found: gradle", "gradle"],
+		["sh: ant: not found", "ant"],
+		["/usr/bin/env: 'python': No such file or directory", "python"],
+	];
+	for (const [line, name] of missing) assert.match(envProblem(`collected 0 items\n${line}`, ws) ?? "", new RegExp(`«${name}» is not installed`), line);
+});

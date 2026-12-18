@@ -418,3 +418,12 @@ test("glued tool arguments: a read with `limit=N,offset` reads the asked lines, 
 	assert.doesNotMatch(views[1], /line_1 = 1\n/, "not the head of the file");
 	assert.ok(events().some((e) => e.event === "args_repaired" && e.tool === "read"));
 });
+
+test("classifier: a redirect glued to a name, any descriptor's >, >| and a command after a single & (code review)", () => {
+	assert.deepEqual(kinds("rm keep.txt>/dev/null"), ["delete"], "the glued redirect hid the delete");
+	assert.deepEqual(kinds("python3 run.py 2>keep.txt"), ["overwrite"], "2> empties the file too");
+	assert.deepEqual(kinds("echo x >| keep.txt"), ["overwrite"]);
+	assert.deepEqual(kinds("make & rm keep.txt"), ["delete"]);
+	assert.deepEqual(kinds("python3 run.py 2>>keep.txt; echo hi >/dev/null; cat keep.txt 2>&1 | head"), []);
+	assert.deepEqual(classifyBash("rm 'keep.txt'", fs)[0].paths, ["keep.txt"], "quotes are removed from the operands");
+});

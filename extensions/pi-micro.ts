@@ -703,6 +703,9 @@ export default function piMicro(pi: ExtensionAPI) {
 		sameFail = 0;
 		lastSig = "";
 		rollbacks = 0;
+		// Checkpoints belong to one goal: a rollback must never go back to another goal's (or session's) state.
+		lastSha = "";
+		baselineSha = "";
 		gates.onStep();
 	}
 
@@ -794,7 +797,7 @@ export default function piMicro(pi: ExtensionAPI) {
 		vecLogged = false;
 		vecUnsaved = false;
 		vecSavedAt = 0;
-		localized = { goal: "", line: "" };
+		localized = { goal: "", line: "", vectors: false };
 		knowledge = readKnowledge(knowledgeFile);
 		log("session_start", { goal: state.goal.slice(0, 200), agenda: state.agenda.length, off: [...cfg.off] });
 		status(ctx);
@@ -810,7 +813,6 @@ export default function piMicro(pi: ExtensionAPI) {
 			state = setGoal(state, text);
 			resetFlow();
 			openPoints.clear();
-			baselineSha = "";
 			exampleAsked = false;
 			programCheckRefused = false;
 			request = text;

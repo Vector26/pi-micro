@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -10,7 +10,9 @@ import { checkLine, checkTimeout, MAX_CHECK_MS, summarize } from "../extensions/
 import { asksForChange, filterTools, hasTestFiles, isTestPath, nativeToolCall, phaseLine, phaseOf, textToolCall, writeTargets } from "../extensions/lib/flow.ts";
 import { repairArgs } from "../extensions/lib/args.ts";
 import { withoutHeredocBodies } from "../extensions/lib/danger.ts";
+import { syntaxError } from "../extensions/lib/syntax.ts";
 import { writesFiles } from "../extensions/lib/brief.ts";
+import { hostExec } from "./helpers.ts";
 import { GateTracker } from "../extensions/lib/gates.ts";
 
 function planned() {
@@ -399,4 +401,39 @@ test("flow: write targets are read quote-aware (seen live: iceberg-4748, a multi
 	assert.deepEqual(writeTargets("sed -i '1ifrom __future__ import annotations\\n' pkg/schema.py"), ["pkg/schema.py"]);
 	assert.deepEqual(writeTargets('echo "a > b; c" && python3 x.py < in.txt 2>&1'), [], "quoted > and ; are text, < is input");
 	assert.deepEqual(writeTargets("python3 x.py >out.txt 2>err.log"), ["out.txt"]);
+});
+
+test("gates: a redirect glued to a word, and << inside quotes, arithmetic or a comment, are read as the shell reads them (code review)", () => {
+	assert.deepEqual(writeTargets("cat gen.py>src/mod.py"), ["src/mod.py"]);
+	assert.deepEqual(writeTargets("python3 gen.py>>out.py 2>err.log"), ["out.py"]);
+	assert.deepEqual(writeTargets("echo ok >| a.py; make &> build.log"), ["a.py", "build.log"]);
+	assert.deepEqual(writeTargets("x1>o.py"), ["o.py"], "only a word of digits is a descriptor");
+	assert.deepEqual(writeTargets("diff <(sort a) <(sort b) >d.txt"), ["d.txt"]);
+	assert.deepEqual(writeTargets("(( n > 3 )) && echo big; [[ a > b ]] && echo after; echo $((1 > 2))"), []);
+	assert.deepEqual(writeTargets("pytest -q 2>&1 >/dev/null; python3 x.py >&2"), []);
+	for (const c of ['echo "a << b"\ncat x>y.py', "echo $((1 << 3))\ncat x>y.py", "# x << y\ncat x>y.py", 'python3 -c "\nprint(1 << 3)\n"\ncat x>y.py']) {
+		assert.ok(writesFiles(c), c);
+		assert.deepEqual(writeTargets(c), ["y.py"], c);
+	}
+	assert.equal(withoutHeredocBodies("cat <<-END\n\tbody\n\tEND\nls"), "cat <<-END\nls");
+	assert.equal(withoutHeredocBodies("cat <<\\EOF\nbody\nEOF\nls"), "cat <<\\EOF\nls");
+	assert.equal(withoutHeredocBodies("grep -c x <<< 'a'\nls"), "grep -c x <<< 'a'\nls");
+});
+
+test("syntax gate: the project's own Python decides what parses; one that cannot start is passed over (code review)", async () => {
+	const ws = mkdtempSync(join(tmpdir(), "pim-syn-"));
+	const file = join(ws, "m.py");
+	writeFileSync(file, "def f(:\n");
+	const exec = hostExec();
+	assert.match((await syntaxError(exec, ws, file)) ?? "", /m\.py:1:\d+: /, "no project Python: the system's");
+	mkdirSync(join(ws, ".venv/bin"), { recursive: true });
+	const py = join(ws, ".venv/bin/python");
+	writeFileSync(py, `#!/bin/sh\necho "$5:1:7: parsed by the project's own Python"\nexit 1\n`);
+	chmodSync(py, 0o755);
+	assert.match((await syntaxError(exec, ws, file)) ?? "", /parsed by the project's own Python/);
+	writeFileSync(py, "#!/bin/sh\necho 'Fatal Python error: init_fs_encoding'\nexit 1\n");
+	assert.match((await syntaxError(exec, ws, file)) ?? "", /m\.py:1:\d+: /, "a project Python that cannot start: the system's");
+	rmSync(py);
+	writeFileSync(file, "x = 1\n");
+	assert.equal(await syntaxError(exec, ws, file), null);
 });

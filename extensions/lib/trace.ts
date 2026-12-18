@@ -128,7 +128,13 @@ export function envProblem(output: string, ws: string): string | null {
 		const top = missing[1].split(".")[0];
 		if (!ownModule(ws, top) && declaredPackages(ws).has(top.toLowerCase().replace(/_/g, "-"))) return `the Python package «${top}» is listed as a dependency but is not installed here`;
 	}
-	const cmd = /(?:^|\n)(?:[\w/.-]*sh: )?(?:line \d+: |\d+: )?([\w.+-]+): (?:command )?not found/.exec(output);
+	// In the shell's own words (bash, dash, busybox, zsh, a #!/usr/bin/env line): an application's "Error: not found" is none.
+	const cmd =
+		/(?:^|\n)(?:\S+: )?(?:line \d+: )?([\w.+-]+): command not found[ \t]*(?:\r?\n|$)/.exec(output) ??
+		/(?:^|\n)\S*: \d+: ([\w.+-]+): not found/.exec(output) ??
+		/(?:^|\n)(?:\S*\/)?(?:ba|da|z|k)?sh: ([\w.+-]+): not found/.exec(output) ??
+		/(?:^|\n)\S*sh: command not found: ([\w.+-]+)/.exec(output) ??
+		/(?:^|\n)(?:\S*\/)?env: '?([\w.+-]+)'?: No such file or directory/.exec(output);
 	if (cmd) return `the command «${cmd[1]}» is not installed here`;
 	if (/Could not (?:resolve dependencies|transfer artifact)|Temporary failure in name resolution|Name or service not known|Network is unreachable|getaddrinfo E(?:NOTFOUND|AI_AGAIN)/.test(output)) {
 		return "the tests need the network (or something to download), and this sandbox has none";

@@ -24,7 +24,7 @@ export interface FsInfo {
 	harmless(p: string): boolean;
 }
 
-/** Split on unquoted newline, ; && || | (good enough for classification, not execution). */
+/** Split on unquoted newline, ; && || | |& & (good enough for classification, not execution). */
 function splitTop(cmd: string): string[] {
 	const parts: string[] = [];
 	let cur = "";
@@ -40,8 +40,13 @@ function splitTop(cmd: string): string[] {
 			cur += c;
 		} else if (c === "\\") {
 			cur += c + (cmd[++i] ?? "");
-		} else if (c === "\n" || c === ";" || c === "|" || (c === "&" && cmd[i + 1] === "&")) {
-			if (cmd[i + 1] === c) i++;
+		} else if (c === "|" && cmd[i - 1] === ">") {
+			cur += c; // `>|` is a redirection
+		} else if (c === "&" && (cmd[i + 1] === ">" || cmd[i - 1] === ">" || cmd[i - 1] === "<")) {
+			cur += c; // `&>`, `2>&1`, `<&3` are redirections
+		} else if (c === "\n" || c === ";" || c === "|" || c === "&") {
+			// `make & rm x` runs two commands: a single & ends one as surely as ;
+			if (cmd[i + 1] === c || (c === "|" && cmd[i + 1] === "&")) i++;
 			parts.push(cur);
 			cur = "";
 		} else cur += c;
@@ -50,17 +55,127 @@ function splitTop(cmd: string): string[] {
 	return parts;
 }
 
-export function simpleCommands(cmd: string): Array<{ raw: string; words: string[] }> {
+/** A redirection of one simple command: `2>err.log` is { fd: "2", op: ">", target: "err.log" }. */
+export interface Redirect {
+	/** The descriptor written right before the operator, "" when none. */
+	fd: string;
+	op: string;
+	target: string;
+}
+
+/**
+ * One simple command split the way a shell splits it: quotes group and are removed, a backslash escapes, and a
+ * redirection is its own part even when glued to a word (`gen.py>src/mod.py`). Words never hold a redirection or its
+ * target. Arithmetic, command and process substitution (`$((a > b))`, `$(...)`, `>(...)`) and `[[ a > b ]]` stay words.
+ */
+export function shellParts(raw: string): { words: string[]; redirects: Redirect[] } {
+	const words: string[] = [];
+	const redirects: Redirect[] = [];
+	const op = /&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>/y;
+	let i = 0;
+	/** The index just past the group that opens at `at` (a parenthesis or a backquote): quotes and nesting included. */
+	const groupEnd = (at: number): number => {
+		let depth = 0;
+		for (let j = at; j < raw.length; j++) {
+			const c = raw[j];
+			if (c === "\\") j++;
+			else if (raw[at] === "`") {
+				if (c === "`" && j > at) return j + 1;
+			} else if (c === "'") {
+				const k = raw.indexOf("'", j + 1);
+				j = k < 0 ? raw.length : k;
+			} else if (c === '"') {
+				for (j++; j < raw.length && raw[j] !== '"'; j++) if (raw[j] === "\\") j++;
+			} else if (c === "(") depth++;
+			else if (c === ")" && --depth === 0) return j + 1;
+		}
+		return raw.length;
+	};
+	/** The word that starts at i, up to a blank (or a redirection, when `stop`); null when none starts there. */
+	const word = (stop: boolean): string | null => {
+		let text = "";
+		let found = false;
+		while (i < raw.length && !/\s/.test(raw[i])) {
+			const c = raw[i];
+			const next = raw[i + 1] ?? "";
+			if (c === "\\" && next === "\n") {
+				i += 2; // a line continuation is no character at all
+				continue;
+			}
+			if (c === "'") {
+				const k = raw.indexOf("'", i + 1);
+				const end = k < 0 ? raw.length : k;
+				text += raw.slice(i + 1, end);
+				i = end + 1;
+			} else if (c === '"') {
+				for (i++; i < raw.length && raw[i] !== '"'; i++) {
+					if (raw[i] === "\\" && '"\\$`'.includes(raw[i + 1] ?? "x")) i++;
+					text += raw[i] ?? "";
+				}
+				i++;
+			} else if (c === "\\") {
+				text += next;
+				i += 2;
+			} else if (c === "`" || ((c === "$" || c === "<" || c === ">") && next === "(") || (c === "(" && next === "(" && !found)) {
+				const end = groupEnd(c === "`" || c === "(" ? i : i + 1);
+				text += raw.slice(i, end);
+				i = end;
+			} else if (stop && (c === "<" || c === ">" || (c === "&" && next === ">"))) {
+				break;
+			} else {
+				text += c;
+				i++;
+			}
+			found = true;
+		}
+		return found ? text : null;
+	};
+	while (i < raw.length) {
+		if (/\s/.test(raw[i])) {
+			i++;
+			continue;
+		}
+		const start = i;
+		// Inside [[ ]] a < or > compares strings.
+		const w = word(!(words[0] === "[[" && !words.includes("]]")));
+		op.lastIndex = i;
+		const m = i < raw.length && !/\s/.test(raw[i]) ? op.exec(raw) : null;
+		if (!m) {
+			if (w !== null) words.push(w);
+			else if (i === start) i++; // never loop without progress
+			continue;
+		}
+		// A word of digits right before the operator is its descriptor (`2>err`); any other word stays a word (`a.py>b`).
+		let fd = "";
+		if (w !== null) {
+			if (/^\d+$/.test(raw.slice(start, i))) fd = w;
+			else words.push(w);
+		}
+		i += m[0].length;
+		while (raw[i] === " " || raw[i] === "\t") i++;
+		redirects.push({ fd, op: m[0], target: word(true) ?? "" });
+	}
+	return { words, redirects };
+}
+
+/** Whether a redirection writes a file: not a descriptor copy (`2>&1`), not /dev/null, not an input. */
+export function writesTo(r: Redirect): boolean {
+	if (!r.target || r.target === "/dev/null") return false;
+	if (r.op === ">&") return !/^(?:\d+-?|-)$/.test(r.target);
+	return [">", ">>", ">|", "&>", "&>>"].includes(r.op);
+}
+
+export function simpleCommands(cmd: string): Array<{ raw: string; words: string[]; redirects: Redirect[] }> {
 	return splitTop(cmd)
-		.map((raw) => ({ raw: raw.trim(), words: (raw.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map((t) => t.replace(/^(['"])([\s\S]*)\1$/, "$2")) }))
-		.filter((c) => c.words.length > 0);
+		.map((raw) => ({ raw: raw.trim(), ...shellParts(raw) }))
+		.filter((c) => c.words.length > 0 || c.redirects.length > 0);
 }
 
 /** A dry run re-executes model text in the sandbox, so it must not contain anything that runs code. */
 const UNSAFE_DRY = /\$\(|`|[<>]\(|>|&|(^|\s)-(exec|execdir|ok|okdir|fprint\w*|fls)\b/;
 
 function operands(words: string[]): string[] {
-	return words.slice(1).filter((w) => !w.startsWith("-") && !/^\d*[<>]/.test(w));
+	return words.slice(1).filter((w) => !w.startsWith("-"));
 }
 
 const GLOB = /[*?[\]$`~{]/;
@@ -84,8 +199,8 @@ const GIT_RULES: Array<[RegExp, DangerKind, string]> = [
 
 export function classifyBash(cmd: string, fs: FsInfo): Danger[] {
 	const out: Danger[] = [];
-	for (const { raw, words } of simpleCommands(cmd)) {
-		const prog = words[0].replace(/^.*\//, "");
+	for (const { raw, words, redirects } of simpleCommands(cmd)) {
+		const prog = (words[0] ?? "").replace(/^.*\//, "");
 		const args = words.slice(1).join(" ");
 		const ops = operands(words);
 		if (["rm", "rmdir", "unlink", "shred"].includes(prog)) {
@@ -121,11 +236,11 @@ export function classifyBash(cmd: string, fs: FsInfo): Danger[] {
 		} else if (/^(python3?|node)$/.test(prog) && /(os\.remove|os\.unlink|os\.rmdir|shutil\.rmtree|\.unlink\(|\.rmtree\(|rmSync|unlinkSync|rmdirSync)/.test(args)) {
 			out.push({ kind: "delete", what: `deletes files from inline ${prog} code`, paths: [] });
 		}
-		// `>` onto an existing user file wipes it (">>" appends and is fine).
-		for (const m of words.join(" ").matchAll(/(?:^|[^>&\d])>\|?\s*([^\s>&|;<]+)/g)) {
-			const t = m[1];
-			if (t !== "/dev/null" && fs.kind(t) === "file" && !fs.harmless(t)) {
-				out.push({ kind: "overwrite", what: `replaces the whole content of existing ${t} with '>'`, paths: [t] });
+		// `>` onto an existing user file wipes it, from any descriptor (`2>f` too); ">>" appends and is fine.
+		for (const r of redirects) {
+			const t = r.target;
+			if (writesTo(r) && !r.op.endsWith(">>") && fs.kind(t) === "file" && !fs.harmless(t)) {
+				out.push({ kind: "overwrite", what: `replaces the whole content of existing ${t} with '${r.fd}${r.op}'`, paths: [t] });
 			}
 		}
 	}
@@ -215,11 +330,36 @@ export function reasonProblem(reason: unknown): string | null {
 export function withoutHeredocBodies(cmd: string): string {
 	const lines = cmd.split("\n");
 	const out: string[] = [];
+	let quote = ""; // a quote the line before left open: `python3 -c "` then `x = 1 << 3` is no heredoc
 	for (let i = 0; i < lines.length; i++) {
-		out.push(lines[i]);
-		for (const m of lines[i].matchAll(/(?<!<)<<(?!<)-?\s*(['"]?)(\w+)\1/g)) {
+		const line = lines[i];
+		out.push(line);
+		const markers: string[] = [];
+		let arith = 0; // inside (( )): << shifts bits
+		for (let j = 0; j < line.length; j++) {
+			const c = line[j];
+			if (quote) {
+				if (c === "\\" && quote === '"') j++;
+				else if (c === quote) quote = "";
+			} else if (c === "'" || c === '"') quote = c;
+			else if (c === "\\") j++;
+			else if (c === "#" && (j === 0 || /[\s;&|(]/.test(line[j - 1]))) break;
+			else if (line.startsWith("((", j)) {
+				arith++;
+				j++;
+			} else if (arith && line.startsWith("))", j)) {
+				arith--;
+				j++;
+			} else if (line.startsWith("<<<", j)) j += 2;
+			else if (!arith && line.startsWith("<<", j)) {
+				const m = /^<<-?[ \t]*(?:'(\w+)'|"(\w+)"|\\?(\w+))/.exec(line.slice(j));
+				if (m) markers.push(m[1] ?? m[2] ?? m[3]);
+				j += m ? m[0].length - 1 : 1;
+			}
+		}
+		for (const marker of markers) {
 			i++;
-			while (i < lines.length && lines[i].trim() !== m[2]) i++;
+			while (i < lines.length && lines[i].trim() !== marker) i++;
 		}
 	}
 	return out.join("\n");
