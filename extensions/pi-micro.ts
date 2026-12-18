@@ -103,9 +103,9 @@ import {
 	usesOf,
 	vectorsFile,
 } from "./lib/index.ts";
-import { type Failure, failuresIn, type Impact, impactNote, impactOf, SERVICE_TESTS, searchPattern, testCommandFor, testFileOf, testsByReach, touched } from "./lib/impact.ts";
+import { baselineCommand, type Failure, failuresIn, type Impact, impactNote, impactOf, importRoots, SERVICE_TESTS, searchPattern, testCommandFor, testFileOf, testsByReach, touched } from "./lib/impact.ts";
 import { cannotIn, hedgeIn, rewordedErrors, ripples, unfinished } from "./lib/finish.ts";
-import { mutantBlock, survivors } from "./lib/mutate.ts";
+import { changedLines, mutantBlock, survivors } from "./lib/mutate.ts";
 import { BRIEF_PLAIN, CASE_HINT, casesOf, EXAMPLE_QUESTION, exampleOf, JARGON_MAX, jargonShare, plainBrief, plainCases, plainMessage, USAGE_HEAD, usageOf, type SideLLM, type SideUI, sideChat, translateCorrection } from "./lib/plain.ts";
 import { envProblem, frames, importProblem, warningAsError, whereBlock } from "./lib/trace.ts";
 import { runInSandbox, workspaceFile } from "./lib/sandbox.ts";
@@ -521,7 +521,8 @@ export default function piMicro(pi: ExtensionAPI) {
 		// The files with failures, run once more on the baseline's code: a test that fails there too is not this work's.
 		const fresh = [...new Set(failed.map((f) => testFileOf(f.id)))].filter((f) => !baselineRan.has(f));
 		if (fresh.length) {
-			const before = await checkRunner(baselineCommand(check, fresh), cwd, Math.min(AFFECTED_MS, AFFECTED_FILE_MS * fresh.length)).catch(() => undefined);
+			const command = baselineCommand(baselineSha, `${WIDE}${testCommandFor(check, fresh)}`, ENV_DIRS, importRoots(cwd));
+			const before = await checkRunner(command, cwd, Math.min(AFFECTED_MS, AFFECTED_FILE_MS * fresh.length)).catch(() => undefined);
 			const out = before?.output ?? before?.tail ?? "";
 			// Only a run that got as far as running the tests says anything about them.
 			if (before && before.code !== null && /\b\d+ (passed|failed|errors?)\b|Tests run: \d+/.test(out)) {
@@ -548,12 +549,6 @@ export default function piMicro(pi: ExtensionAPI) {
 				lastRegressions.slice(0, 8).map((f) => f.id),
 			)}\``
 		);
-	}
-
-	/** The check for `ids`, run on the baseline's files in a temporary copy: the workspace stays as it is. */
-	function baselineCommand(check: string, ids: string[]): string {
-		const links = ENV_DIRS.map((d) => `[ -e ${d} ] && ln -s "$PWD/${d}" "$B/${d}";`).join(" ");
-		return `B=$(mktemp -d) && git archive ${baselineSha} | tar -x -C "$B" && { ${links} true; } && cd "$B" && ${WIDE}${testCommandFor(check, ids)}`;
 	}
 
 	/**
@@ -665,7 +660,8 @@ export default function piMicro(pi: ExtensionAPI) {
 			let mutants = "";
 			if (on("mutants") && cfg.mutants > 0 && lastCheck?.ok && check) {
 				const files = [...new Set([...gates.written, ...gates.edited])].filter((f) => isCodePath(f) && !isTestPath(relative(cwd, f), check) && workspaceFile(cwd, f));
-				const m = await survivors(checkRunner, cwd, check, files, cfg.mutants, checkTimeout(slowest.ms));
+				const diff = baselineSha ? await diffSince(sandboxExec, cwd, baselineSha) : null;
+				const m = await survivors(checkRunner, cwd, check, files, cfg.mutants, checkTimeout(slowest.ms), diff === null ? undefined : changedLines(diff));
 				log("mutants", { tried: m.tried, survived: m.lines.length });
 				mutants = mutantBlock(m.lines, m.tried);
 			}

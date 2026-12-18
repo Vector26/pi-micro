@@ -10,8 +10,10 @@
  *   similar   code that does the same by meaning (vectors), for the same reason
  * Pure over the index and the workspace's files.
  */
-import { basename } from "node:path";
+import { readdirSync, readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { simpleCommands } from "./danger.ts";
+import { workspaceFile } from "./sandbox.ts";
 import { type Chunk, type CodeIndex, defsOf, enclosing, fileGraph, type Sym, similarCode, usesOf, vectorOf } from "./index.ts";
 
 export interface Touched {
@@ -328,6 +330,68 @@ export function testCommandFor(check: string, targets: string[]): string | undef
 		kept.push(w);
 	}
 	return `${kept.join(" ")} ${targets.map(quote).join(" ")}`;
+}
+
+/**
+ * The workspace folders its virtualenv puts on Python's import path, relative to `ws` ("" for the workspace itself): an
+ * editable install names them in a .pth file (a folder per line, absolute or relative to site-packages) or maps its
+ * packages to them in a finder module (`'pkg': '/ws/src/pkg'`, setuptools and hatchling alike).
+ */
+export function importRoots(ws: string): string[] {
+	const roots: string[] = [];
+	let real: string;
+	try {
+		real = realpathSync(ws);
+	} catch {
+		return [];
+	}
+	const add = (p: string) => {
+		const rel = relative(real, p);
+		if (!rel.startsWith("..") && !isAbsolute(rel) && /^[\w./-]*$/.test(rel) && !roots.includes(rel)) roots.push(rel);
+	};
+	for (const env of [".venv", "venv"]) {
+		let libs: string[];
+		try {
+			libs = readdirSync(join(ws, env, "lib")).filter((d) => /^python\d/.test(d));
+		} catch {
+			continue;
+		}
+		for (const lib of libs) {
+			const site = join(ws, env, "lib", lib, "site-packages");
+			let names: string[];
+			try {
+				names = readdirSync(site).sort();
+			} catch {
+				continue;
+			}
+			for (const name of names) {
+				const pth = name.endsWith(".pth");
+				if (!pth && !/editable.*\.py$/.test(name)) continue;
+				const file = workspaceFile(ws, join(site, name));
+				if (!file) continue;
+				const text = readFileSync(file, "utf8");
+				if (pth) {
+					for (const raw of text.split("\n")) {
+						const line = raw.trim();
+						if (line && !line.startsWith("#") && !/^import[\s\t]/.test(line)) add(resolve(dirname(file), line));
+					}
+				} else for (const m of text.matchAll(/['"](\/[^'"\n]+)['"]/g)) add(dirname(m[1]));
+			}
+		}
+	}
+	return roots;
+}
+
+/**
+ * The shell command that runs `test` on checkpoint `sha`'s files in a temporary copy, the workspace left as it is: the
+ * project's environment folders are linked in, and the folders an editable install points Python at (importRoots) come
+ * first on its import path from the copy, or the "before" run would import the workspace's changed code and a test
+ * the change broke would look broken before it too.
+ */
+export function baselineCommand(sha: string, test: string, envDirs: string[], roots: string[]): string {
+	const links = envDirs.map((d) => `[ -e ${d} ] && ln -s "$PWD/${d}" "$B/${d}";`).join(" ");
+	const path = roots.length ? `PYTHONPATH="${roots.map((r) => (r ? `$B/${r}` : "$B")).join(":")}\${PYTHONPATH:+:$PYTHONPATH}" ` : "";
+	return `B=$(mktemp -d) && git archive ${sha} | tar -x -C "$B" && { ${links} true; } && cd "$B" && ${path}${test}`;
 }
 
 export interface Failure {

@@ -12,7 +12,7 @@ import { dropAsks } from "../extensions/pi-micro.ts";
 import { askProblem, decisionLines, openSlots, renderBrief } from "../extensions/lib/brief.ts";
 import { summarize } from "../extensions/lib/check.ts";
 import { failureSignature, mustAct, requireToolCall } from "../extensions/lib/flow.ts";
-import { mutantBlock, mutantsOf, pickMutants, survivors } from "../extensions/lib/mutate.ts";
+import { changedLines, mutantBlock, mutantsOf, pickMutants, survivors } from "../extensions/lib/mutate.ts";
 import { scoutProblem } from "../extensions/lib/scout.ts";
 import { allSeen, call, fakeUI, harness, say, seen } from "./helpers.ts";
 
@@ -484,4 +484,17 @@ test("research: the address check answers the way Node asked, one address or all
 	assert.deepEqual(await ask("8.8.8.8", false), [null, "8.8.8.8", 4]);
 	assert.match(String((await ask("127.0.0.1", true))[0]), /private address/);
 	assert.match(String((await ask("localhost", false))[0]), /private address/);
+});
+
+test("mutants: only the lines the work changed get planted bugs (code review)", async () => {
+	const ws = mkdtempSync(join(tmpdir(), "pim-mut-"));
+	writeFileSync(join(ws, "grade.py"), "def grade(n):\n    if n >= 50:\n        return True\n    return n < 0\n");
+	const tried: string[] = [];
+	const run = async (_c: string, dir: string) => (tried.push(readFileSync(join(dir, "grade.py"), "utf8")), summarize(1, "1 failed", 1));
+	const diff = "diff --git a/grade.py b/grade.py\n--- a/grade.py\n+++ b/grade.py\n@@ -4 +4 @@ def grade(n):\n-    return False\n+    return n < 0\n";
+	assert.deepEqual([...(changedLines(diff).get("grade.py") ?? [])], [4]);
+	assert.deepEqual([...(changedLines("+++ b/a.py\n@@ -3,0 +4,2 @@\n+x\n+y\n@@ -9 +10,0 @@\n-z\n").get("a.py") ?? [])], [4, 5], "added lines; a deletion adds none");
+	const r = await survivors(run, ws, "pytest", [join(ws, "grade.py")], 5, 1000, changedLines(diff));
+	assert.equal(r.tried, 1);
+	assert.match(tried[0], /return n <= 0/, "the one mutant is on the changed line");
 });

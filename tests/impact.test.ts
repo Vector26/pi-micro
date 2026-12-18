@@ -2,14 +2,14 @@
 // automatic lookups; the workspace's own vector index (lib/index.ts).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
 import { summarize } from "../extensions/lib/check.ts";
 import { isTestPath } from "../extensions/lib/flow.ts";
-import { failuresIn, impactNote, impactOf, importedNames, searchPattern, testCommandFor, testsByReach, touched } from "../extensions/lib/impact.ts";
+import { baselineCommand, failuresIn, impactNote, impactOf, importedNames, importRoots, searchPattern, testCommandFor, testsByReach, touched } from "../extensions/lib/impact.ts";
 import { buildIndex, embedChunks, indexPath, loadVectors, saveVectors, vectorsFile } from "../extensions/lib/index.ts";
 import { call, harness, say, seen } from "./helpers.ts";
 
@@ -234,6 +234,9 @@ test("blast radius in a session: every code change shows what it can affect; at 
 		},
 	});
 	files(cwd);
+	// The project installed editable: the "before" run must import the copy's code, not this changed one.
+	mkdirSync(join(cwd, ".venv/lib/python3.12/site-packages"), { recursive: true });
+	writeFileSync(join(cwd, ".venv/lib/python3.12/site-packages/__editable__.pkg-0.1.pth"), `${cwd}\n`);
 	const views: string[] = [];
 	const step = (fn: () => unknown) => ((ctx: Context) => (views.push(seen(ctx)), fn())) as never;
 	faux.setResponses([
@@ -260,7 +263,7 @@ test("blast radius in a session: every code change shows what it can affect; at 
 		],
 	);
 	assert.equal(checks.filter((c) => c.includes("git archive")).length, 1, "the baseline is run once, for the file with the failure");
-	assert.match(checks.find((c) => c.includes("git archive")) ?? "", /cd "\$B" && COLUMNS=250 python3 -m pytest -q tests\/test_top\.py$/);
+	assert.match(checks.find((c) => c.includes("git archive")) ?? "", /cd "\$B" && PYTHONPATH="\$B\$\{PYTHONPATH:\+:\$PYTHONPATH\}" COLUMNS=250 python3 -m pytest -q tests\/test_top\.py$/, "the copy's own code first");
 	assert.equal(faux.getPendingResponseCount(), 0);
 });
 
@@ -347,4 +350,27 @@ test("index (headless): the workspace's own vector index is saved after a comple
 	assert.ok(ev?.ok && ev.coverage === 1 && ev.total === ev.vectors, `every piece has a vector: ${JSON.stringify(ev)}`);
 	const saved = loadVectors(vectorsFile(indexPath(cwd, { ...process.env, ...env })), { ...process.env, ...env });
 	assert.equal(Object.keys(saved ?? {}).length, ev?.total, "saved next to the code index");
+});
+
+test("baseline: the copy runs its own code, not the workspace's that an editable install points Python at (code review)", () => {
+	const ws = mkdtempSync(join(tmpdir(), "pim-edit-"));
+	const git = (...a: string[]) => spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: ws, encoding: "utf8" });
+	mkdirSync(join(ws, "src/pkg"), { recursive: true });
+	writeFileSync(join(ws, "src/pkg/__init__.py"), "def f():\n    return 'before'\n");
+	git("init", "-q");
+	git("add", "-A");
+	git("commit", "-qm", "base");
+	const sha = git("rev-parse", "HEAD").stdout.trim();
+	writeFileSync(join(ws, "src/pkg/__init__.py"), "def f():\n    return 'after'\n");
+	assert.equal(spawnSync("python3", ["-m", "venv", "--without-pip", join(ws, ".venv")]).status, 0);
+	const lib = readdirSync(join(ws, ".venv/lib")).find((d) => d.startsWith("python")) as string;
+	const site = join(ws, ".venv/lib", lib, "site-packages");
+	writeFileSync(join(site, "__editable__.pkg-1.0.pth"), `${join(ws, "src")}\n`);
+	writeFileSync(join(site, "__editable___other_1_0_finder.py"), `MAPPING: dict[str, str] = {'other': '${join(ws, "lib/other")}'}\n`);
+	writeFileSync(join(site, "vendor.pth"), "../../../../vendor\n/usr/lib/python3/dist-packages\nimport os\n");
+	assert.deepEqual(importRoots(ws), ["src", "lib", "vendor"], "the workspace's own folders only, relative lines too");
+	const run = (roots: string[]) =>
+		spawnSync("bash", ["-c", baselineCommand(sha, `.venv/bin/python -c "import pkg; print(pkg.f())"`, [".venv"], roots)], { cwd: ws, encoding: "utf8" }).stdout.trim();
+	assert.equal(run([]), "after", "without them the copy imports the changed workspace code");
+	assert.equal(run(importRoots(ws)), "before");
 });

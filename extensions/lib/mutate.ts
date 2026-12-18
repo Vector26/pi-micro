@@ -71,6 +71,23 @@ export function mutantsOf(file: string, text: string): Mutant[] {
 	return out;
 }
 
+/** The lines a diff (`git diff -U0`) adds or changes, by file, numbered as in the new file. */
+export function changedLines(diff: string): Map<string, Set<number>> {
+	const out = new Map<string, Set<number>>();
+	let lines: Set<number> | undefined;
+	for (const l of diff.split("\n")) {
+		if (l.startsWith("+++ ")) {
+			const f = /^\+\+\+ b\/(.+)$/.exec(l)?.[1];
+			lines = f ? (out.get(f) ?? new Set<number>()) : undefined;
+			if (f && lines) out.set(f, lines);
+			continue;
+		}
+		const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(l);
+		if (h && lines) for (let i = 0; i < (h[2] === undefined ? 1 : Number(h[2])); i++) lines.add(Number(h[1]) + i);
+	}
+	return out;
+}
+
 /** At most `max` mutants spread evenly over all candidates (deterministic). */
 export function pickMutants(all: Mutant[], max: number): Mutant[] {
 	if (all.length <= max) return all;
@@ -83,9 +100,18 @@ const COPY_SKIP = new Set([".git", "__pycache__", ".pytest_cache"]);
 
 /**
  * Runs the check against each mutant in a throwaway copy of `ws`: how many were tried, and the survivors, one line each.
- * `files` are absolute paths of the code (not tests) the run changed.
+ * `files` are absolute paths of the code (not tests) the run changed; `changed`, when known, the lines it changed in
+ * them by relative path: only those get mutants (a survivor in code the work never touched is not its gap).
  */
-export async function survivors(run: CheckRunner, ws: string, check: string, files: string[], max: number, timeoutMs: number): Promise<{ tried: number; lines: string[] }> {
+export async function survivors(
+	run: CheckRunner,
+	ws: string,
+	check: string,
+	files: string[],
+	max: number,
+	timeoutMs: number,
+	changed?: Map<string, Set<number>>,
+): Promise<{ tried: number; lines: string[] }> {
 	if (max <= 0 || !files.length) return { tried: 0, lines: [] };
 	const all: Mutant[] = [];
 	for (const f of files) {
@@ -95,7 +121,7 @@ export async function survivors(run: CheckRunner, ws: string, check: string, fil
 			/* deleted since: nothing to mutate */
 		}
 	}
-	const picked = pickMutants(all, max);
+	const picked = pickMutants(changed ? all.filter((m) => changed.get(m.file)?.has(m.line)) : all, max);
 	if (!picked.length) return { tried: 0, lines: [] };
 	const copy = mkdtempSync(join(tmpdir(), "pi-micro-mutants-"));
 	const out: string[] = [];
