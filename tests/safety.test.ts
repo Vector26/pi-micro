@@ -427,3 +427,16 @@ test("classifier: a redirect glued to a name, any descriptor's >, >| and a comma
 	assert.deepEqual(kinds("python3 run.py 2>>keep.txt; echo hi >/dev/null; cat keep.txt 2>&1 | head"), []);
 	assert.deepEqual(classifyBash("rm 'keep.txt'", fs)[0].paths, ["keep.txt"], "quotes are removed from the operands");
 });
+
+test("classifier: a heredoc is data unless the command it feeds runs it; strings and comments in code are data (seen live: iceberg-4701 dev)", () => {
+	assert.deepEqual(kinds(`python3 -c 'content = """import shutil\nshutil.rmtree(d)\n"""\nopen("repro.py", "w").write(content)'`), [], "the rmtree is text being written");
+	assert.deepEqual(kinds("python3 -c 'import os  # os.remove(x) some day\nprint(1)'"), []);
+	assert.deepEqual(kinds(`python3 -c 'import os; os.remove("keep.txt")'`), ["delete"]);
+	assert.deepEqual(kinds(`python3 -Ic 'import shutil; shutil.rmtree("src")'`), ["delete"]);
+	assert.deepEqual(kinds("cat > clean.sh <<'EOF'\nrm -rf src\nEOF"), [], "a script being written does not run");
+	assert.deepEqual(kinds("bash <<'EOF'\nrm -rf src\nEOF"), ["delete"], "a script fed to a shell runs");
+	assert.deepEqual(kinds("env -u PYTHONPATH .venv/bin/python - <<'EOF'\nimport shutil\nshutil.rmtree('src')\nEOF"), ["delete"], "code fed to Python runs");
+	assert.deepEqual(kinds("node <<'EOF'\nconst s = 'fs.rmSync(x)';\nconsole.log(s)\nEOF"), []);
+	assert.deepEqual(kinds("FOO=1 rm -rf src"), ["delete"], "an assignment before the program");
+	assert.deepEqual(kinds("env -u PYTHONPATH rm keep.txt"), ["delete"]);
+});

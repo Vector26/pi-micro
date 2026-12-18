@@ -197,10 +197,41 @@ const GIT_RULES: Array<[RegExp, DangerKind, string]> = [
 	[/^(reflog\s+expire|gc\b.*--prune)/, "history", "permanently drops unreachable commits"],
 ];
 
+const INTERPRETER = /^(?:python(?:\d+(?:\.\d+)*)?|node)$/;
+const INLINE_DELETE = /(os\.remove|os\.unlink|os\.rmdir|shutil\.rmtree|\.unlink\(|\.rmtree\(|rmSync|unlinkSync|rmdirSync)/;
+
+/** The program a command runs, past `VAR=x` assignments and `env` with its options, and where it sits in `words`. */
+function program(words: string[]): { prog: string; at: number } {
+	let i = 0;
+	while (i < words.length && /^\w+=/.test(words[i])) i++;
+	if ((words[i] ?? "").replace(/^.*\//, "") === "env") {
+		for (i++; i < words.length; i++) {
+			if (/^(?:-u|--unset|-C|--chdir)$/.test(words[i])) i++;
+			else if (!/^-|^\w+=/.test(words[i])) break;
+		}
+	}
+	return { prog: (words[i] ?? "").replace(/^.*\//, ""), at: Math.min(i, words.length) };
+}
+
+/** The code given on the command line: Python's -c (also -Ic), Node's -e/-p. */
+function inlineCode(words: string[]): string {
+	const i = words.findIndex((w, k) => k > 0 && /^-(?:\w*c|e|p)$|^--(?:eval|print)$/.test(w));
+	return i > 0 ? (words[i + 1] ?? "") : "";
+}
+
+/** Code without its string literals and comments: what it says is data; only what it calls can delete. */
+function codeOnly(code: string, prog: string): string {
+	const bare = code.replace(/"""[\s\S]*?"""|'''[\s\S]*?'''|`(?:\\[\s\S]|[^`\\])*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g, '""');
+	return bare.replace(prog === "node" ? /\/\/.*$/gm : /#.*$/gm, "");
+}
+
 export function classifyBash(cmd: string, fs: FsInfo): Danger[] {
 	const out: Danger[] = [];
-	for (const { raw, words, redirects } of simpleCommands(cmd)) {
-		const prog = (words[0] ?? "").replace(/^.*\//, "");
+	const { text, docs } = splitHeredocs(cmd);
+	for (const { raw, words: all, redirects } of simpleCommands(text)) {
+		// `FOO=1 rm x` and `env -u X rm x` run rm.
+		const { prog, at } = program(all);
+		const words = all.slice(at);
 		const args = words.slice(1).join(" ");
 		const ops = operands(words);
 		if (["rm", "rmdir", "unlink", "shred"].includes(prog)) {
@@ -233,7 +264,9 @@ export function classifyBash(cmd: string, fs: FsInfo): Danger[] {
 			out.push({ kind: "permissions", what: `recursively changes ownership/permissions (${prog} -R)`, paths: ops.slice(1) });
 		} else if (/^(sqlite3?|psql|mysql)$/.test(prog) && /\b(drop|delete\s+from|truncate)\b/i.test(args)) {
 			out.push({ kind: "data", what: "deletes database data (DROP/DELETE/TRUNCATE)", paths: [] });
-		} else if (/^(python3?|node)$/.test(prog) && /(os\.remove|os\.unlink|os\.rmdir|shutil\.rmtree|\.unlink\(|\.rmtree\(|rmSync|unlinkSync|rmdirSync)/.test(args)) {
+		} else if (INTERPRETER.test(prog) && INLINE_DELETE.test(codeOnly(inlineCode(words), prog))) {
+			// Seen live (iceberg-4701, dev): `python3 -c 'content = """...shutil.rmtree(d)..."""; open(f, "w").write(content)'`
+			// writes a script that mentions rmtree; it deletes nothing. Strings and comments are data.
 			out.push({ kind: "delete", what: `deletes files from inline ${prog} code`, paths: [] });
 		}
 		// `>` onto an existing user file wipes it, from any descriptor (`2>f` too); ">>" appends and is fine.
@@ -243,6 +276,13 @@ export function classifyBash(cmd: string, fs: FsInfo): Danger[] {
 				out.push({ kind: "overwrite", what: `replaces the whole content of existing ${t} with '${r.fd}${r.op}'`, paths: [t] });
 			}
 		}
+	}
+	// A heredoc is data, unless the command it feeds runs it: a shell runs its body, Python and Node run theirs.
+	for (const { line, body } of docs) {
+		const feeds = simpleCommands(line).find((c) => c.redirects.some((r) => r.op === "<<" || r.op === "<<-"));
+		const { prog } = program(feeds?.words ?? []);
+		if (/^(?:ba|da|z|k)?sh$/.test(prog)) out.push(...classifyBash(body, fs));
+		else if (INTERPRETER.test(prog) && INLINE_DELETE.test(codeOnly(body, prog))) out.push({ kind: "delete", what: `deletes files from inline ${prog} code`, paths: [] });
 	}
 	return out;
 }
@@ -328,8 +368,14 @@ export function reasonProblem(reason: unknown): string | null {
  * slipped past the "nothing can change yet" gate, `cat >> f <<EOF` did not). `<<<` here-strings are not heredocs.
  */
 export function withoutHeredocBodies(cmd: string): string {
+	return splitHeredocs(cmd).text;
+}
+
+/** The command without its heredoc bodies (withoutHeredocBodies), and each body with the line that opened it. */
+export function splitHeredocs(cmd: string): { text: string; docs: Array<{ line: string; body: string }> } {
 	const lines = cmd.split("\n");
 	const out: string[] = [];
+	const docs: Array<{ line: string; body: string }> = [];
 	let quote = ""; // a quote the line before left open: `python3 -c "` then `x = 1 << 3` is no heredoc
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i];
@@ -358,9 +404,10 @@ export function withoutHeredocBodies(cmd: string): string {
 			}
 		}
 		for (const marker of markers) {
-			i++;
+			const start = ++i;
 			while (i < lines.length && lines[i].trim() !== marker) i++;
+			docs.push({ line, body: lines.slice(start, i).join("\n") });
 		}
 	}
-	return out.join("\n");
+	return { text: out.join("\n"), docs };
 }
