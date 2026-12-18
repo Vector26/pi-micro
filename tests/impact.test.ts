@@ -9,7 +9,7 @@ import { test } from "node:test";
 import type { Context } from "@mariozechner/pi-ai";
 import { summarize } from "../extensions/lib/check.ts";
 import { isTestPath } from "../extensions/lib/flow.ts";
-import { failuresIn, impactNote, impactOf, searchPattern, testCommandFor, testsByReach, touched } from "../extensions/lib/impact.ts";
+import { failuresIn, impactNote, impactOf, importedNames, searchPattern, testCommandFor, testsByReach, touched } from "../extensions/lib/impact.ts";
 import { buildIndex, embedChunks, indexPath, loadVectors, saveVectors, vectorsFile } from "../extensions/lib/index.ts";
 import { call, harness, say, seen } from "./helpers.ts";
 
@@ -114,6 +114,58 @@ test("impact: code that does the same by meaning is named, by the vectors; the c
 	assert.match(impactNote([i], undefined, new Map()), /Similar code by meaning \(check it too\): peak \(pkg\/hill\.py:1\), Hill\.climb \(pkg\/hill\.py:6\)/);
 });
 
+test("impact: an import the change took out while the file still uses it is a change: its users in that file, and their tests", () => {
+	const { ws, diff, index } = changed((ws) => {
+		writeFileSync(join(ws, "pkg/retry.py"), "import random\nimport time\n\n\ndef backoff(n):\n    return n + random.uniform(0, 1)\n");
+		writeFileSync(join(ws, "tests/test_retry.py"), "from pkg.retry import backoff\n\n\ndef test_backoff():\n    assert backoff(1) >= 1\n");
+		git(ws, "add", "-A");
+		git(ws, "commit", "-qm", "retry");
+		writeFileSync(join(ws, "pkg/retry.py"), "import math\nimport time\n\n\ndef backoff(n):\n    return n + random.uniform(0, 1)\n");
+		writeFileSync(join(ws, "pkg/other.py"), "import random\nLIMIT = 3\n\n\ndef base(x):\n    return min(x, LIMIT) + random.random()\n");
+	});
+	const list = touched(index, diff, isTest);
+	assert.deepEqual(
+		list.filter((t) => t.kind === "removed").map((t) => `${t.file}:${t.name}`),
+		["pkg/retry.py:random"],
+		"time stayed; math is new; other.py only added an import",
+	);
+	const [i] = impactOf(ws, index, list.filter((t) => t.kind === "removed"), isTest);
+	assert.deepEqual(
+		i.callers.map((s) => `${s.in}@${s.file}:${s.line}`),
+		["backoff@pkg/retry.py:6"],
+		"its own file's uses only, not other.py's",
+	);
+	assert.deepEqual([...i.tests.keys()], ["tests/test_retry.py"]);
+	assert.match(impactNote([i], undefined, new Map()), /• random \(pkg\/retry\.py, removed\): REMOVED, still used by backoff \(pkg\/retry\.py:6\): those break/);
+});
+
+test("impact: test files that exercise more of the change come first, then the ones that reach it most directly", () => {
+	const mk = (name: string, tests: [string, number, string[]][]) => ({
+		t: { file: "pkg/core.py", name, kind: "function", line: 1, end: 2 },
+		callers: [],
+		tests: new Map(tests.map(([f, depth, names]) => [f, { names: new Set(names), depth }])),
+		siblings: [],
+		similar: [],
+	});
+	const ranked = testsByReach([
+		mk("a", [
+			["tests/c.py", 1, ["t1", "t2", "t3"]],
+			["tests/b.py", 0, ["t4"]],
+		]),
+		mk("b", [["tests/a.py", 2, ["t5"]]]),
+		mk("c", [["tests/a.py", 2, ["t6"]]]),
+	]);
+	assert.deepEqual(ranked, ["tests/a.py", "tests/b.py", "tests/c.py"]);
+});
+
+test("impact: the names an import binds", () => {
+	assert.deepEqual(importedNames("import os.path"), ["os"]);
+	assert.deepEqual(importedNames("from a.b import (c, d as e)  # x"), ["c", "e"]);
+	assert.deepEqual(importedNames("import numpy as np"), ["np"]);
+	assert.deepEqual(importedNames("import static org.junit.Assert.assertEquals;"), ["assertEquals"]);
+	assert.deepEqual(importedNames("x = 1"), []);
+});
+
 test("impact: with no test calling into the change, the test files that import its file are named", () => {
 	const { ws, diff, index } = changed((ws) => writeFileSync(join(ws, "pkg/core.py"), `${CORE}\n\ndef unused(x):\n    return x\n`));
 	const [i] = impactOf(ws, index, touched(index, diff, isTest), isTest);
@@ -208,7 +260,7 @@ test("blast radius in a session: every code change shows what it can affect; at 
 		],
 	);
 	assert.equal(checks.filter((c) => c.includes("git archive")).length, 1, "the baseline is run once, for the file with the failure");
-	assert.match(checks.find((c) => c.includes("git archive")) ?? "", /cd "\$B" && python3 -m pytest -q tests\/test_top\.py$/);
+	assert.match(checks.find((c) => c.includes("git archive")) ?? "", /cd "\$B" && COLUMNS=250 python3 -m pytest -q tests\/test_top\.py$/);
 	assert.equal(faux.getPendingResponseCount(), 0);
 });
 
@@ -226,6 +278,7 @@ test("blast radius in a session: an existing test file that does not finish here
 	faux.setResponses([
 		call("brief", BRIEF),
 		call("agenda", { op: "plan", items: ["base adds 2"] }),
+		call("write", { path: "pkg/extra.py", content: "def extra():\n    return 1\n" }),
 		call("read", { path: "pkg/core.py" }),
 		call("edit", { path: "pkg/core.py", edits: [{ oldText: "    return x + 1\n", newText: "    return x + 2\n" }] }),
 		call("edit", { path: "pkg/core.py", edits: [{ oldText: "    return mid(x) - 1\n", newText: "    return mid(x) - 3\n" }] }),
@@ -243,6 +296,7 @@ test("blast radius in a session: an existing test file that does not finish here
 		],
 	);
 	assert.equal(checks.filter((c) => c.includes("tests/test_slow.py")).length, 1);
+	assert.equal(events().find((e) => e.event === "impact")?.defs, 0, "a new file has no users yet: no radius for it");
 });
 
 test("lookups in a session: a code search and the first read of a code file get the index's answer, once each", async (t) => {

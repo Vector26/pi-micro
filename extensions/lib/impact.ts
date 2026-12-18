@@ -18,10 +18,12 @@ export interface Touched {
 	file: string;
 	name: string;
 	parent?: string;
-	/** function, method, class; "name" for a top-level constant or variable; "removed" for a definition the change deleted. */
+	/** function, method, class; "name" for a top-level constant or variable; "removed" for a definition or import the change deleted. */
 	kind: string;
 	line: number;
 	end: number;
+	/** An import's name: only its own file can use it. */
+	local?: boolean;
 }
 
 export interface Site {
@@ -54,6 +56,23 @@ export const qualified = (t: { name: string; parent?: string }) => (t.parent ? `
 const DEF_HEAD = /^\s*(?:async\s+)?def\s+(\w+)|^\s*class\s+(\w+)|^\s*(?:export\s+)?(?:async\s+)?function\s+(\w+)/;
 const TOP_NAME = /^(?:export\s+)?(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)\s*(?::[^=]+)?=(?!=)/;
 
+const PY_IMPORT = /^import\s+(.+)$|^from\s+\S+\s+import\s+\(?([^)#]+)\)?/;
+const JAVA_IMPORT = /^import\s+(?:static\s+)?[\w.]+\.(\w+)\s*;/;
+
+/** The names a top-level import line binds: `import a.b` binds a, `from m import x as y` binds y. */
+export function importedNames(text: string): string[] {
+	const j = JAVA_IMPORT.exec(text);
+	if (j) return [j[1]];
+	const m = PY_IMPORT.exec(text.replace(/\s+#.*$/, ""));
+	if (!m) return [];
+	return (m[1] ?? m[2])
+		.split(",")
+		.map((p) => p.trim())
+		.filter(Boolean)
+		.map((p) => /\bas\s+(\w+)$/.exec(p)?.[1] ?? (m[1] ? p.split(".")[0] : p))
+		.filter((n) => /^\w+$/.test(n));
+}
+
 function innermost(syms: Sym[], line: number): Sym | undefined {
 	return syms.filter((s) => s.line <= line && s.end >= line).sort((a, b) => a.end - a.line - (b.end - b.line))[0];
 }
@@ -69,6 +88,7 @@ export function touched(index: CodeIndex, diff: string, isTest: (p: string) => b
 	let syms: Sym[] = [];
 	let at = 0;
 	const removedDefs: [string, string][] = [];
+	const imports = new Map<string, { removed: Set<string>; added: Set<string> }>();
 	for (const l of diff.split("\n")) {
 		if (l.startsWith("diff --git ")) {
 			const f = / b\/(.+)$/.exec(l)?.[1] ?? "";
@@ -96,6 +116,12 @@ export function touched(index: CodeIndex, diff: string, isTest: (p: string) => b
 			if (name) removedDefs.push([file, name]);
 		}
 		if ((l.startsWith("+") || l.startsWith("-")) && !/^\s/.test(text)) {
+			const names = importedNames(text);
+			if (names.length) {
+				const seen = imports.get(file) ?? { removed: new Set<string>(), added: new Set<string>() };
+				for (const n of names) seen[l.startsWith("-") ? "removed" : "added"].add(n);
+				imports.set(file, seen);
+			}
 			const m = TOP_NAME.exec(text);
 			const line = l.startsWith("+") ? at : 0;
 			if (m && !innermost(syms, line) && m[1].length > 2) out.set(`${file}:${m[1]}`, { file, name: m[1], kind: "name", line, end: line });
@@ -104,6 +130,13 @@ export function touched(index: CodeIndex, diff: string, isTest: (p: string) => b
 	}
 	for (const [f, name] of removedDefs) {
 		if (!index.files[f]?.syms.some((s) => s.name === name)) out.set(`${f}:-${name}`, { file: f, name, kind: "removed", line: 0, end: 0 });
+	}
+	// An import the change took out while the file still uses the name (seen in the benchmark, iceberg-4277: `import random`
+	// replaced by `import math`, and the commit retry's random.uniform broke).
+	for (const [f, { removed, added }] of imports) {
+		for (const name of removed) {
+			if (!added.has(name) && index.files[f]?.idents.includes(name)) out.set(`${f}:-${name}`, { file: f, name, kind: "removed", line: 0, end: 0, local: true });
+		}
 	}
 	return [...out.values()];
 }
@@ -127,7 +160,9 @@ export function impactOf(ws: string, index: CodeIndex, list: Touched[], isTest: 
 	return list.slice(0, max).map((t) => {
 		const own = (s: Site) => s.file === t.file && s.line >= t.line && s.line <= t.end;
 		const calls = t.kind === "function" || t.kind === "method";
-		const direct = sitesOf(ws, index, qualified(t), calls, isTest).filter((s) => !own(s));
+		// An import's name is read in its own file only.
+		const scope = t.local ? { ...index, files: { [t.file]: index.files[t.file] }, scip: undefined } : index;
+		const direct = sitesOf(ws, scope, qualified(t), calls, isTest).filter((s) => !own(s));
 		const callers = direct.filter((s) => !isTest(s.file));
 		const tests = new Map<string, Reach>();
 		const addTest = (s: Site, depth: number) => {

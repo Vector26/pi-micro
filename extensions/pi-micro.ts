@@ -184,6 +184,8 @@ const AFFECTED_FILE_MS = 90_000;
 const AFFECTED_MS = 300_000;
 /** Folders a project's tests need that git does not track (environments, dependencies): linked into a baseline copy. */
 const ENV_DIRS = [".venv", "venv", "node_modules", ".m2repo", ".maven", ".jdk"];
+/** pytest cuts each failure's reason to the terminal's width, 80 without one: the harness's own runs get a wide one. */
+const WIDE = "COLUMNS=250 ";
 /** Follow-ups for a call that did not run (written as text or markup), in a row without a real call. Not stops: separate cap. */
 const MAX_UNRUN = 3;
 /** Where a headless stop follow-up goes; bin/headless.mjs listens (same string there). */
@@ -473,12 +475,15 @@ export default function piMicro(pi: ExtensionAPI) {
 		return { diff, added };
 	}
 
-	/** The change's blast radius (lib/impact.ts), of `files` only when given. Tests this work added are its own, not existing ones. */
+	/**
+	 * The change's blast radius (lib/impact.ts), of `files` only when given. A file this work added has no users yet, and
+	 * the tests it added are its own, not existing ones.
+	 */
 	async function radius(cwd: string, change: { diff: string; added: Set<string> }, files: string[] | undefined, max: number): Promise<Impact[]> {
 		const check = state.brief?.check ?? "";
 		const isTest = (p: string) => isTestPath(p, check);
 		const idx = await currentIndex(cwd);
-		const list = touched(idx, change.diff, isTest).filter((t) => !files || files.includes(t.file));
+		const list = touched(idx, change.diff, isTest).filter((t) => !change.added.has(t.file) && (!files || files.includes(t.file)));
 		const impacts = impactOf(cwd, idx, list, isTest, max);
 		for (const i of impacts) for (const f of [...i.tests.keys()]) if (change.added.has(f)) i.tests.delete(f);
 		return impacts;
@@ -497,18 +502,20 @@ export default function piMicro(pi: ExtensionAPI) {
 	 * -4277): fixes that passed their own tests broke tests in other files that the model never ran.
 	 */
 	async function regressions(cwd: string, change: { diff: string; added: Set<string> }): Promise<string[]> {
+		// A file with a test the change broke is run again until it passes, whatever else the change reaches by then.
+		const sticky = lastRegressions.map((f) => testFileOf(f.id));
 		lastRegressions = [];
 		const check = state.brief?.check ?? "";
 		if (!on("index") || !check) return [];
 		const t0 = Date.now();
-		const files = runnableTests(await radius(cwd, change, undefined, 6), AFFECTED_FILES);
+		const files = [...new Set([...sticky, ...runnableTests(await radius(cwd, change, undefined, 6), AFFECTED_FILES)])];
 		if (!testCommandFor(check, files)) return [];
 		// One run per file: a file that hangs here costs its own time only, and is not run again.
 		const failed: Failure[] = [];
 		const end = Date.now() + AFFECTED_MS;
 		for (const f of files) {
 			const left = end - Date.now();
-			const r = left > 10_000 ? await checkRunner(testCommandFor(check, [f]) ?? "", cwd, Math.min(AFFECTED_FILE_MS, left)).catch(() => undefined) : undefined;
+			const r = left > 10_000 ? await checkRunner(`${WIDE}${testCommandFor(check, [f])}`, cwd, Math.min(AFFECTED_FILE_MS, left)).catch(() => undefined) : undefined;
 			if (!r || r.code === null) slowTests.add(f);
 			else if (!r.ok) failed.push(...failuresIn(r.output ?? r.tail));
 		}
@@ -518,7 +525,7 @@ export default function piMicro(pi: ExtensionAPI) {
 			const before = await checkRunner(baselineCommand(check, fresh), cwd, Math.min(AFFECTED_MS, AFFECTED_FILE_MS * fresh.length)).catch(() => undefined);
 			const out = before?.output ?? before?.tail ?? "";
 			// Only a run that got as far as running the tests says anything about them.
-			if (before && before.code !== null && /\d+ (passed|failed)|Tests run: \d+/.test(out)) {
+			if (before && before.code !== null && /\b\d+ (passed|failed|errors?)\b|Tests run: \d+/.test(out)) {
 				for (const f of fresh) baselineRan.add(f);
 				for (const f of failuresIn(out)) baselineFailed.add(f.id);
 			}
@@ -547,7 +554,7 @@ export default function piMicro(pi: ExtensionAPI) {
 	/** The check for `ids`, run on the baseline's files in a temporary copy: the workspace stays as it is. */
 	function baselineCommand(check: string, ids: string[]): string {
 		const links = ENV_DIRS.map((d) => `[ -e ${d} ] && ln -s "$PWD/${d}" "$B/${d}";`).join(" ");
-		return `B=$(mktemp -d) && git archive ${baselineSha} | tar -x -C "$B" && { ${links} true; } && cd "$B" && ${testCommandFor(check, ids)}`;
+		return `B=$(mktemp -d) && git archive ${baselineSha} | tar -x -C "$B" && { ${links} true; } && cd "$B" && ${WIDE}${testCommandFor(check, ids)}`;
 	}
 
 	/**
